@@ -10,5 +10,7 @@
   [the milestone](docs/M2.md).
 - **Host evidence:** unit tests and 36 strict E2E gates passed; ASan/UBSan
   passed with LeakSanitizer disabled because this runner blocked it.
+- **PS4-target check:** five milestone C files cross-compiled warning-free
+  and combined into a non-runnable object. See [target checks](docs/TARGET_CHECKS.md).
 - **Not verified:** leak-enabled host run, macOS host run, console linkage,
   physical power loss or firmware compatibility. No credential was used.
