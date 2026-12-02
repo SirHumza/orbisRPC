@@ -34,6 +34,7 @@ void daemon_sess_reset(daemon_sess_t *s){
     s->last[0] = 0;
     s->sess_tid[0] = 0;
     s->started = 0;
+    s->segment_started_mono = -1;
     s->last_tsync = 0;
     s->home_posted = 0;
     s->prev_tid[0] = 0;
@@ -45,6 +46,16 @@ void daemon_sess_reset(daemon_sess_t *s){
     s->healthy_marked = 0;
     s->sess_restored = 0;
     s->last_reconcile = 0;
+}
+
+void daemon_sess_begin_segment(daemon_sess_t *s, int64_t now_mono){
+    s->segment_started_mono = now_mono;
+}
+
+int64_t daemon_sess_take_segment(daemon_sess_t *s, int64_t now_mono){
+    int64_t began = s->segment_started_mono;
+    s->segment_started_mono = -1;
+    return began >= 0 && now_mono > began ? now_mono - began : 0;
 }
 
 int daemon_session_restore_valid(const char *title_id, size_t title_len,
