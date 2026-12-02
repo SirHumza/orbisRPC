@@ -80,4 +80,10 @@ int procwalk_record_has_i32(const unsigned char *rec, size_t recsz, int want);
  * padding is full of int32 0). */
 int procwalk_any_record_has_i32(const unsigned char *buf, size_t sz, int want);
 
+/* 1 if any record with the requested name contains the positive value,
+ * 0 for named records with no hit, -2 for no records under that name,
+ * or -1 if a negative result cannot be established from this buffer. */
+int procwalk_named_records_have_i32(const unsigned char *buf, size_t sz,
+                                    const char *needle, int want);
+
 #endif /* PROCWALK_H */

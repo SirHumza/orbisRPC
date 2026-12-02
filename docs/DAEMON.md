@@ -91,4 +91,6 @@ persist atomically with validation; 10-min resume window; playtime ledger.
 Health: dirty-boot marker (marker-first ordering), crash counter, 3-strike
 safe mode, signed all-or-nothing updates with boot rollback. A failed stage,
 writeback or close never replaces the existing marker or counter.
-Single-instance lock with sysctl liveness + exact-name check.
+Single-instance lock: the process census checks every record with the
+expected payload name and treats an unreadable census as unknown. Unknown
+liveness does not justify reclaiming a peer's lock.
