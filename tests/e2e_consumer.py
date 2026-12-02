@@ -92,6 +92,11 @@ check("queue/failed-post-retries", "will retry" in d)
 check("state/explicit", "pres_set" in d and "STATE: presence" in d)
 check("art/disk-cache", "artwork_cache.json" in src("orbisrpc/art.c"))
 check("cfg/schema-save-checked", "cfg_save" in d and "unwritable" in d)
+check("cfg/live-master-switch",
+      "while(!stop_if_config_disabled())" in d
+      and "if(stop_if_config_disabled()) return 1;" in d
+      and "if(!next.enabled)" in d
+      and "s_stop && s_dc.connected" in d)
 # 9. signed updates, no unsigned fallback
 upd = src("orbisrpc/updater.c")
 check("update/check-notify-only", "updater_check_notify" in upd)

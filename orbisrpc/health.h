@@ -31,5 +31,7 @@ int health_boot_note_crash(void);
 #ifdef HEALTH_TESTABLE
 /* Override the base dir for crash.count/boot.dirty (host tests). */
 void health_set_base(const char *dir);
+/* Inject writeback failure without depending on the host filesystem. */
+void health_fail_sync_for_test(int fail);
 #endif
 #endif

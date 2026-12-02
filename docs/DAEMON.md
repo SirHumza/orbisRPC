@@ -87,7 +87,12 @@ Game tile carries a small system badge. 7-day disk cache + memory cache.
 ## Time, sessions, health
 
 SNTP (connected UDP, Nov 2023–Dec 2034 window) drives timer ms. Sessions
-persist atomically with validation; 10-min resume window; playtime ledger.
+persist atomically with validation; 10-min resume window. The legacy playtime
+ledger banks only the confirmed monotonic segment, independently of the
+restored display timer.
 Health: dirty-boot marker (marker-first ordering), crash counter, 3-strike
-safe mode, signed all-or-nothing updates with boot rollback.
-Single-instance lock with sysctl liveness + exact-name check.
+safe mode, signed all-or-nothing updates with boot rollback. A failed stage,
+writeback or close never replaces the existing marker or counter.
+Single-instance lock: the process census checks every record with the
+expected payload name and treats an unreadable census as unknown. Unknown
+liveness does not justify reclaiming a peer's lock.

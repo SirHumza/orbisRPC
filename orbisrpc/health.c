@@ -57,39 +57,48 @@ static int read_count(void){
     return n;
 }
 
-static void write_count(int n){
-    char cp[320], tmp[352];
-    crash_path(cp, sizeof cp);
-    snprintf(tmp, sizeof tmp, "%s.new", cp);
+#ifdef HEALTH_TESTABLE
+static int fail_sync;
+void health_fail_sync_for_test(int fail){ fail_sync = fail; }
+#endif
+
+static int sync_health_fd(int fd){
+#ifdef HEALTH_TESTABLE
+    if(fail_sync){ errno = EIO; return -1; }
+#endif
+    int rc;
+    do { rc = fsync(fd); } while(rc == -1 && errno == EINTR);
+    return rc;
+}
+
+/* Do not replace the previous decision on any writeback failure. */
+static void write_state(const char *path, const char *value){
+    char tmp[352];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
     FILE *f = fopen(tmp, "wb");
-    if(!f) return;
-    fprintf(f, "%d\n", n);
-    if(fflush(f) != 0){ fclose(f); remove(tmp); return; }
-    int fd = fileno(f);
-    if(fd >= 0) fsync(fd);
-    fclose(f);
-    if(rename(tmp, cp) != 0){ log_msg("health: counter rename failed"); remove(tmp); }
+    if(!f){ log_msg("health: cannot stage boot state"); return; }
+    int ok = fputs(value, f) >= 0 && fflush(f) == 0;
+    if(ok){
+        int fd = fileno(f);
+        ok = fd >= 0 && sync_health_fd(fd) == 0;
+    }
+    if(fclose(f) != 0) ok = 0;
+    if(ok && rename(tmp, path) == 0) return;
+    log_msg("health: boot-state writeback failed");
+    remove(tmp);
+}
+
+static void write_count(int n){
+    char cp[320], value[32];
+    crash_path(cp, sizeof cp);
+    snprintf(value, sizeof value, "%d\n", n);
+    write_state(cp, value);
 }
 
 static void write_dirty(void){
-    char dp[320], tmp[352];
+    char dp[320];
     dirty_path(dp, sizeof dp);
-    snprintf(tmp, sizeof tmp, "%s.new", dp);
-    FILE *f = fopen(tmp, "wb");
-    if(!f){
-        /* best-effort: try direct write (dir may not allow tmp+rename) */
-        f = fopen(dp, "wb");
-        if(!f) return;
-        fprintf(f, "dirty\n");
-        fclose(f);
-        return;
-    }
-    fprintf(f, "dirty\n");
-    if(fflush(f) != 0){ fclose(f); remove(tmp); return; }
-    int fd = fileno(f);
-    if(fd >= 0) fsync(fd);
-    fclose(f);
-    if(rename(tmp, dp) != 0){ log_msg("health: dirty-marker rename failed"); remove(tmp); }
+    write_state(dp, "dirty\n");
 }
 
 static void clear_path(const char *p){

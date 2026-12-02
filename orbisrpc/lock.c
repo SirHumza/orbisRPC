@@ -19,29 +19,19 @@
  * lock while the first is still running and both fight over the gateway
  * (observed on 13.52 as doubled + torn log lines and dueling sessions).
  *
- * Narrow to the record whose name is exactly "Payload" (unambiguous), then
- * look for the pid anywhere inside it. If no record carries that name the
- * daemon may run under another comm, so fall back to scanning every
- * well-formed record for the pid instead of declaring it dead.
- * Spelled-out bias: a false positive only costs an unnecessary stand-down,
- * a false negative costs two daemons, so err toward matching. */
+ * Search every matching "Payload" record, not just the first. Fall back
+ * to the table-wide search only when that process name is absent.
+ * An unavailable or malformed table cannot disprove a live peer. */
 static int pid_live(int pid){
     if(pid <= 0 || pid == (int)getpid()) return 0;
     int mib[4] = { 1, 14, 8, 0 };
     size_t sz = 0;
-    if(sysctl(mib, 4, NULL, &sz, NULL, 0) != 0) return 0;
+    if(sysctl(mib, 4, NULL, &sz, NULL, 0) != 0) return 1;
     static unsigned char buf[256*1024];
-    if(sz > sizeof buf) return 1; /* huge table: assume live, fail closed */
-    if(sysctl(mib, 4, buf, &sz, NULL, 0) != 0) return 0;
-    const unsigned char *rec = NULL;
-    size_t recsz = 0;
-    /* rc -1 = unreadable table: fail closed, assume a peer holds the lock */
-    int rc = procwalk_find_comm(buf, sz, "Payload", &rec, &recsz);
-    if(rc == -1) return 1;
-    if(rc == 0) return procwalk_record_has_i32(rec, recsz, pid);
-    /* No "Payload" record at all (-2): the holder may live under another
-     * comm. A table-wide pid hit still reads as live; -1 (malformed)
-     * also reads as live. Only a clean walk with no hit reads as dead. */
+    if(sz == 0 || sz > sizeof buf) return 1;
+    if(sysctl(mib, 4, buf, &sz, NULL, 0) != 0 || sz > sizeof buf) return 1;
+    int rc = procwalk_named_records_have_i32(buf, sz, "Payload", pid);
+    if(rc != -2) return rc != 0; /* unknown or matched: do not reclaim */
     return procwalk_any_record_has_i32(buf, sz, pid) != 0;
 }
 #else
