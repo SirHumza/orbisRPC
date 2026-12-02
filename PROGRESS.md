@@ -8,6 +8,8 @@
 - **M2: legacy ledger accounting.** Bank confirmed segments once without
   changing the displayed resume timer or legacy line format. See
   [the milestone](docs/M2.md).
+- **M3: live privacy stop.** Honor an explicit config disable during active
+  use or reconnect backoff. See [the milestone](docs/M3.md).
 - **Host evidence:** unit tests and 36 strict E2E gates passed; ASan/UBSan
   passed with LeakSanitizer disabled because this runner blocked it.
 - **PS4-target check:** five milestone C files cross-compiled warning-free

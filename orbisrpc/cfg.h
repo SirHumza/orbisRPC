@@ -65,6 +65,11 @@ typedef struct {
 extern cfg_t g_cfg;
 /* Failed loads leave c unchanged; initialize defaults before the first load. */
 int cfg_load(const char *path, cfg_t *c);
+#define CFG_DISABLE_POLL_SECS 5
+/* 1 only when a due check observes an explicit, unique enabled:false.
+ * Missing, malformed and not-yet-due snapshots do not change live state.
+ * Initialize next_check to 0; now is monotonic seconds. */
+int cfg_disable_poll(const char *path, int64_t now, int64_t *next_check);
 /* Cross-process transaction lock for read/modify/save; release with cfg_unlock. */
 int cfg_lock(const char *path);
 void cfg_unlock(int fd);

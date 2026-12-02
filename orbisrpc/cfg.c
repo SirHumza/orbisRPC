@@ -100,35 +100,65 @@ static int duplicate_credential_key(const jl_val_t *root){
     return 0;
 }
 
-int cfg_load(const char *path, cfg_t *c) {
-    if(!path || !c) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) { log_msg("config unavailable at %s; keeping current config", path); return -1; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
-    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
-    if (sz <= 0 || sz > (1<<20)) { fclose(f); return -1; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return -1; }
-    size_t n = fread(buf, 1, (size_t)sz, f); fclose(f);
-    if(n != (size_t)sz){ free(buf); log_msg("config read failed at %s", path); return -1; }
-    buf[n] = 0;
+/* Read one bounded, complete snapshot. A non-regular path must not stall
+ * the daemon, including a FIFO left behind after a bad manual edit. */
+static jl_val_t *config_root(const char *path){
+    if(!path) return NULL;
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if(fd < 0) return NULL;
+    struct stat st;
+    if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+       st.st_size <= 0 || st.st_size > (1<<20)){
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if(!f){ close(fd); return NULL; }
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz);
+    if(!buf){ fclose(f); return NULL; }
+    size_t n = fread(buf, 1, sz, f);
+    int complete = n == sz && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
     const char *json = buf;
     size_t json_len = n;
     if(json_len >= 3 && (unsigned char)json[0] == 0xef &&
-       (unsigned char)json[1] == 0xbb &&
-       (unsigned char)json[2] == 0xbf){
+       (unsigned char)json[1] == 0xbb && (unsigned char)json[2] == 0xbf){
         json += 3;
         json_len -= 3;
     }
-    jl_val_t *root = jl_parse(json, json_len);
+    jl_val_t *root = complete ? jl_parse(json, json_len) : NULL;
     free(buf);
-    if (!root) { log_msg("config parse failed; keeping current config"); return -1; }
-    if (root->type != JL_OBJECT) {
-        jl_free(root);
-        log_msg("config root is not an object; keeping current config");
-        return -1;
+    if(root && root->type != JL_OBJECT){ jl_free(root); return NULL; }
+    return root;
+}
+
+/* Return only an unambiguous top-level JSON boolean. */
+static int config_enabled(const jl_val_t *root, int fallback){
+    const jl_val_t *field = NULL;
+    for(const jl_val_t *p = root->child; p; p = p->next){
+        if(!p->str || p->strlen != 7 || memcmp(p->str, "enabled", 7)) continue;
+        if(field) return fallback;
+        field = p->child;
     }
+    return field && field->type == JL_BOOL ? (int)field->num : fallback;
+}
+
+int cfg_disable_poll(const char *path, int64_t now, int64_t *next_check){
+    if(!next_check || now < 0 || now < *next_check) return 0;
+    *next_check = now > INT64_MAX - CFG_DISABLE_POLL_SECS ?
+                  INT64_MAX : now + CFG_DISABLE_POLL_SECS;
+    jl_val_t *root = config_root(path);
+    if(!root) return 0;
+    int disabled = config_enabled(root, 1) == 0;
+    jl_free(root);
+    return disabled;
+}
+
+int cfg_load(const char *path, cfg_t *c) {
+    if(!path || !c) return -1;
+    jl_val_t *root = config_root(path);
+    if(!root){ log_msg("config unavailable or malformed; keeping current config"); return -1; }
     if(duplicate_credential_key(root)){
         jl_free(root);
         log_msg("config contains duplicate credential fields; keeping current config");
@@ -189,7 +219,7 @@ int cfg_load(const char *path, cfg_t *c) {
             next.n_titles++;
         }
     }
-    o = jl_obj_get(root, "enabled");         if (o && o->type == JL_BOOL)   next.enabled = (int)o->num;
+    next.enabled = config_enabled(root, next.enabled);
     o = jl_obj_get(root, "pkgzone_enabled"); if (o && o->type == JL_BOOL)   next.pkgzone_enabled = (int)o->num;
     o = jl_obj_get(root, "retro_enabled");  if (o && o->type == JL_BOOL)   next.retro_enabled = (int)o->num;
     o = jl_obj_get(root, "custom_enabled"); if (o && o->type == JL_BOOL)   next.custom_enabled = (int)o->num;

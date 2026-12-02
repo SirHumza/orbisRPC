@@ -832,6 +832,55 @@ static void test_base64(void) {
     assert(strcmp(out, "Zm9v") == 0);
 }
 
+static void write_switch_fixture(const char *path, const char *json){
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(json, f) >= 0);
+    assert(fclose(f) == 0);
+}
+
+static void test_live_config_master_switch(void){
+    char dir[64], path[96], edit[96];
+    assert(make_tmpdir(dir, sizeof dir) == 0);
+    snprintf(path, sizeof path, "%s/config.json", dir);
+    snprintf(edit, sizeof edit, "%s/config.json.new", dir);
+    int64_t next = 0;
+    write_switch_fixture(path, "{\"enabled\":true}");
+    assert(cfg_disable_poll(path, 100, &next) == 0);
+    assert(next == 105);
+    write_switch_fixture(edit, "{\"enabled\":false}");
+    assert(rename(edit, path) == 0);
+    assert(cfg_disable_poll(path, 104, &next) == 0);
+    assert(next == 105);
+    assert(cfg_disable_poll(path, 105, &next) == 1);
+    assert(next == 110);
+    cfg_t c;
+    cfg_defaults(&c);
+    assert(cfg_load(path, &c) == 0 && c.enabled == 0);
+
+    const char *invalid[] = {
+        "{\"enabled\":false,",
+        "{\"enabled\":false,\"enabled\":true}",
+        "{\"enabled\":0}",
+        "{\"other\":{\"enabled\":false}}",
+        "{\"enabled\\u0000\":false}",
+        "[{\"enabled\":false}]",
+        "{\"enabled\":false}suffix",
+    };
+    for(size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++){
+        write_switch_fixture(path, invalid[i]);
+        assert(cfg_disable_poll(path, next, &next) == 0);
+    }
+    write_switch_fixture(path, "\xef\xbb\xbf{\"enabled\":false}");
+    assert(cfg_disable_poll(path, next, &next) == 1);
+    assert(unlink(path) == 0);
+    assert(cfg_disable_poll(path, next, &next) == 0);
+    assert(mkfifo(path, 0600) == 0);
+    alarm(3); /* Regression guard: do not hang on a special file. */
+    assert(cfg_disable_poll(path, next, &next) == 0);
+    alarm(0);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
 static void test_cfg_titles(void) {
     char dir[64], path[96], path2[96];
     assert(make_tmpdir(dir, sizeof dir) == 0);
@@ -2166,6 +2215,7 @@ int main(void) {
     test_art_parse();
     test_health_safe_mode();
     test_health_failed_writeback();
+    test_live_config_master_switch();
     test_cfg_titles();
     test_cfg_learn();
     test_appdb();
