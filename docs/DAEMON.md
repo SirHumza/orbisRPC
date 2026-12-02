@@ -89,5 +89,6 @@ Game tile carries a small system badge. 7-day disk cache + memory cache.
 SNTP (connected UDP, Nov 2023–Dec 2034 window) drives timer ms. Sessions
 persist atomically with validation; 10-min resume window; playtime ledger.
 Health: dirty-boot marker (marker-first ordering), crash counter, 3-strike
-safe mode, signed all-or-nothing updates with boot rollback.
+safe mode, signed all-or-nothing updates with boot rollback. A failed stage,
+writeback or close never replaces the existing marker or counter.
 Single-instance lock with sysctl liveness + exact-name check.
