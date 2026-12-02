@@ -2,6 +2,9 @@
 
 - **M0: health-state persistence.** Preserve previous crash state on write
   failure. See [the milestone](docs/M0.md) and [prior art](docs/PRIOR_ART.md).
+- **M1: single-instance liveness.** Keep the daemon lock when a second
+  process shares its name or the process census cannot establish absence.
+  See [the milestone](docs/M1.md).
 - **Host evidence:** unit tests and 36 strict E2E gates passed; ASan/UBSan
   passed with LeakSanitizer disabled because this runner blocked it.
 - **Not verified:** leak-enabled host run, macOS host run, console linkage,

@@ -74,10 +74,9 @@ int test_ws_send_ok = 0, test_ws_send_calls = 0, test_ws_recv_idle = 0;
 
 /* Portable temp dir (mkdtemp needs feature macros this toolchain lacks). */
 static int make_tmpdir(char *out, size_t cap){
-    static int seq = 0;
-    snprintf(out, cap, "/tmp/orx_test_%d_%d", (int)getpid(), seq++);
-    if(mkdir(out, 0700) != 0) return -1;
-    return 0;
+    int n = snprintf(out, cap, "/tmp/orx_test_XXXXXX");
+    if(n < 0 || (size_t)n >= cap) return -1;
+    return mkdtemp(out) ? 0 : -1;
 }
 
 static void test_json(void) {
@@ -1418,6 +1417,30 @@ static void test_procwalk(void) {
     assert(procwalk_first_structsize(NULL, 16) == 0);
 }
 
+static void test_lock_census_multiple_payloads(void){
+    unsigned char buf[256] = {0};
+    const int first = 2468, owner = 9012;
+    size_t at = put_rec(buf, 0, 64, 24, "Payload");
+    put_i32(buf + 8, first);
+    at = put_rec(buf, at, 64, 24, "Payload");
+    put_i32(buf + 64 + 8, owner);
+
+    /* Reproduce the old rule: matching the first name did not establish
+     * whether this lock owner appeared in another record. */
+    const unsigned char *rec = NULL;
+    size_t recsz = 0;
+    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
+    assert(procwalk_record_has_i32(rec, recsz, owner) == 0);
+
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", first) == 1);
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", owner) == 1);
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", 7654) == 0);
+    assert(procwalk_named_records_have_i32(buf, at, "Other", owner) == -2);
+    assert(procwalk_named_records_have_i32(buf, at - 1, "Payload", owner) == -1);
+    assert(procwalk_named_records_have_i32(buf, at + 1, "Payload", 7654) == -1);
+    assert(procwalk_named_records_have_i32(buf, 0, "Payload", owner) == -1);
+}
+
 /* --- procwalk: record lookup + offset-free pid search -----------------
  * lock.c and evict.c used to read the process name at byte 447 and the pid at
  * byte 72 of every kinfo_proc record. Those are 9.00 offsets, so on newer
@@ -2087,6 +2110,7 @@ int main(void) {
     test_gamecache();
     test_fw_normalize();
     test_procwalk();
+    test_lock_census_multiple_payloads();
     test_procwalk_find_and_pid();
     test_procwalk_any_record_pid();
     test_json();

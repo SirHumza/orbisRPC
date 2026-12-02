@@ -110,3 +110,23 @@ int procwalk_any_record_has_i32(const unsigned char *buf, size_t sz, int want){
     }
     return 0;
 }
+
+int procwalk_named_records_have_i32(const unsigned char *buf, size_t sz,
+                                    const char *needle, int want){
+    if(want <= 0) return 0;
+    if(!buf || !needle || !needle[0] || sz == 0) return -1;
+    int saw_name = 0;
+    size_t off = 0;
+    while(off < sz){
+        if(sz - off < sizeof(int)) return -1;
+        int rsz_i = rd_int(buf + off);
+        if(rsz_i < (int)sizeof(int) || (size_t)rsz_i > sz - off) return -1;
+        size_t rsz = (size_t)rsz_i;
+        if(rec_has_comm(buf + off, rsz, needle)){
+            saw_name = 1;
+            if(procwalk_record_has_i32(buf + off, rsz, want)) return 1;
+        }
+        off += rsz;
+    }
+    return saw_name ? 0 : -2;
+}
