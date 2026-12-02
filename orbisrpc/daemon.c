@@ -324,8 +324,9 @@ static void sess_save(const char *tid, const char *name, int64_t started){    jl
     free(s);
 }
 
-/* Playtime ledger: append-only "<title_id> <name> <seconds>" per finished
- * session. Totals are computed by readers (app/docs); the daemon only
+/* Legacy playtime ledger: append-only "<title_id> <name> <seconds>" per
+ * finished observed segment. The display timer may span multiple segments
+ * but is never used for duration. Readers compute totals; the daemon only
  * appends, so a corrupt ledger can never break the runtime. Bounded by
  * one rotation generation: ~40 bytes per line means 64KB is years of
  * sessions, and readers that want full history sum both files. */
@@ -333,8 +334,8 @@ static void sess_save(const char *tid, const char *name, int64_t started){    jl
 #define LEDGER_PATH "/data/orbisRPC/playtime.log"
 #define LEDGER_PREV "/data/orbisRPC/playtime.log.1"
 static void ledger_append(const char *tid, const char *name,
-                          int64_t started, int64_t ended){
-    if(!tid || !tid[0] || ended <= started || started <= 0) return;
+                          int64_t seconds){
+    if(!tid || !tid[0] || seconds <= 0) return;
     struct stat st;
     if(stat(LEDGER_PATH, &st) == 0 && (uint64_t)st.st_size > LEDGER_CAP){
         remove(LEDGER_PREV);
@@ -343,7 +344,7 @@ static void ledger_append(const char *tid, const char *name,
     FILE *f = fopen(LEDGER_PATH, "ab");
     if(!f) return;
     fprintf(f, "%s %s %lld\n", tid, (name && name[0]) ? name : "?",
-            (long long)(ended - started));
+            (long long)seconds);
     fclose(f);
 }
 
@@ -872,8 +873,10 @@ int daemon_run(void){
                          * the clear path already banked ended sessions.) */
                         if(s_sess.active && s_sess.sess_tid[0] &&
                            strcmp(cur_tid,s_sess.sess_tid)!=0)
-                            ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
+                            ledger_append(s_sess.sess_tid, s_sess.last,
+                                          daemon_sess_take_segment(&s_sess, now));
                         s_sess.active = 1;
+                        daemon_sess_begin_segment(&s_sess, now);
                         strncpy(s_sess.sess_tid, cur_tid, sizeof s_sess.sess_tid-1);
                         strncpy(s_sess.last, name, sizeof s_sess.last-1);
                         s_sess.last[sizeof s_sess.last-1] = 0;
@@ -942,7 +945,8 @@ int daemon_run(void){
                         discord_clear_presence(&s_dc);
                         log_msg("presence cleared");
                         pres_set(&s_sess.pres, PS_NONE);
-                        ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
+                        ledger_append(s_sess.sess_tid, s_sess.last,
+                                          daemon_sess_take_segment(&s_sess, now));
                         strncpy(s_sess.prev_tid, s_sess.sess_tid, sizeof s_sess.prev_tid-1);
                         s_sess.prev_started = s_sess.started;
                         s_sess.prev_end = now;

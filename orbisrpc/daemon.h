@@ -23,7 +23,8 @@ typedef struct {
     pres_state_t pres;
     char last[128];
     char sess_tid[16];
-    int64_t started;
+    int64_t started; /* display epoch; may predate this observed segment */
+    int64_t segment_started_mono; /* -1 when there is no bankable segment */
     int64_t last_tsync;
     int home_posted;
     char prev_tid[16];
@@ -39,6 +40,10 @@ typedef struct {
  * (not daemon.c) so host tests can link and drive it without pulling in
  * the whole daemon. */
 void daemon_sess_reset(daemon_sess_t *s);
+/* Begin an observed segment at confirmed detection; consume it once at
+ * confirmed close/switch. The display timer never affects banked seconds. */
+void daemon_sess_begin_segment(daemon_sess_t *s, int64_t now_mono);
+int64_t daemon_sess_take_segment(daemon_sess_t *s, int64_t now_mono);
 int daemon_session_restore_valid(const char *title_id, size_t title_len,
                                  double started);
 

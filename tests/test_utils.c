@@ -1260,6 +1260,41 @@ static void test_sess_reset_clears_session(void){
     assert(s.last_reconcile == 0);
 }
 
+static void test_legacy_ledger_resume_segments(void){
+    daemon_sess_t s;
+    daemon_sess_reset(&s);
+    const int64_t display_epoch = 1700000000;
+    s.started = display_epoch;
+    daemon_sess_begin_segment(&s, 5);
+    int64_t first = daemon_sess_take_segment(&s, 45);
+    assert(first == 40);
+    assert(daemon_sess_take_segment(&s, 45) == 0);
+
+    /* After a 100-second gap, the UI keeps its original display epoch.
+     * Previously the next close wrote all 160 elapsed wall seconds again. */
+    daemon_sess_begin_segment(&s, 145);
+    int64_t resumed = daemon_sess_take_segment(&s, 165);
+    assert(s.started == display_epoch);
+    assert(resumed == 20 && first + resumed == 60);
+
+    /* Wall-clock changes cannot affect the segment. An invalid monotonic
+     * sample must not persist a negative duration. */
+    daemon_sess_begin_segment(&s, 200);
+    s.started = display_epoch - 3600;
+    assert(daemon_sess_take_segment(&s, 202) == 2);
+    daemon_sess_begin_segment(&s, 210);
+    assert(daemon_sess_take_segment(&s, 209) == 0);
+    assert(daemon_sess_take_segment(&s, 211) == 0);
+    daemon_sess_begin_segment(&s, 0);
+    assert(daemon_sess_take_segment(&s, 1) == 1);
+
+    /* A supervisor restart must not infer active play from an old UI epoch. */
+    daemon_sess_begin_segment(&s, 220);
+    daemon_sess_reset(&s);
+    s.started = display_epoch;
+    assert(daemon_sess_take_segment(&s, 250) == 0);
+}
+
 static void test_session_restore_validation(void){
     assert(daemon_session_restore_valid("CUSA12345", 9, 1700000000.0));
     assert(!daemon_session_restore_valid("CUSA12345", 9, 1e300));
@@ -2144,6 +2179,7 @@ int main(void) {
     test_time_apply_steps_and_zeroes();
     test_time_apply_set_fails_keeps_offset();
     test_sess_reset_clears_session();
+    test_legacy_ledger_resume_segments();
     test_session_restore_validation();
     test_supervise_run_returns_body_code();
     test_fault_delay_progression();

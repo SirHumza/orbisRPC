@@ -5,6 +5,9 @@
 - **M1: single-instance liveness.** Keep the daemon lock when a second
   process shares its name or the process census cannot establish absence.
   See [the milestone](docs/M1.md).
+- **M2: legacy ledger accounting.** Bank confirmed segments once without
+  changing the displayed resume timer or legacy line format. See
+  [the milestone](docs/M2.md).
 - **Host evidence:** unit tests and 36 strict E2E gates passed; ASan/UBSan
   passed with LeakSanitizer disabled because this runner blocked it.
 - **Not verified:** leak-enabled host run, macOS host run, console linkage,
