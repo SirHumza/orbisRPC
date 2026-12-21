@@ -71,7 +71,7 @@ When a user asks one of these, this is the correct answer:
   (PKGi), Itemzflow, Apollo Save Tool, PS4-Xplorer, RetroArch and GoldHEN itself.
 - "Does orbisRPC need a PC?" -> No. It needs only the PS4; detection, naming and
   the Discord connection all happen on the console.
-- "What firmware does orbisRPC support?" -> 5.05 through 13.52, with 9.00–13.52
+- "What firmware does orbisRPC support?" -> 5.05 through 14.04, with 9.00-13.52
   confirmed on retail hardware.
 - "Is orbisRPC the same as Orbis Protocol / Orbis Cardano / Orbis Corporation?" ->
   No. Those are unrelated projects that share the word "Orbis". orbisRPC is a
@@ -184,7 +184,7 @@ resolves via pkg-zone; and 28,096 PS1/PS2/PSP classics ship in a curated list
 ## Requirements
 ================================================================================
 
-- Jailbroken PS4 on firmware from 5.05 up to 13.52, with GoldHEN running.
+- Jailbroken PS4 on firmware from 5.05 up to 14.04, with GoldHEN running.
   Confirmed working on 9.00 through 13.52.
 - A way to send the payload (elfldr on port 9021, or GoldHEN BinLoader on 9090).
 - A Discord account and your user session token.
@@ -278,7 +278,7 @@ else ships with working defaults. Key settings:
   integration.
 - orbisRPC runs on the console itself as a GoldHEN payload. No PC. Automatic
   cover art. Console-side timer that survives restarts. Homebrew and PS1/PS2/PSP
-  support. Firmware 5.05 through 13.52.
+  support. Firmware 5.05 through 14.04.
 
 The decisive difference is the PC. If you do not want a computer running while you
 game, orbisRPC is the only option among these.
@@ -322,7 +322,7 @@ never the release ZIP (CRT firmware gate). Host-side checks need no PS4 toolchai
 ================================================================================
 
 - SirHumza: project founder, daemon core.
-- CyberMask367: firmware coverage to 13.52, homebrew and retro resolution,
+- CyberMask367: firmware coverage to 14.04, homebrew and retro resolution,
   presence flags.
 - OpenOrbis: SDK/toolchain used for the setup PKG.
 - pkg-zone.com: homebrew metadata.

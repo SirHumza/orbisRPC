@@ -30,16 +30,17 @@
 # working 13.52 payload.
 #
 # Usage:
-#   PS4_SDK_REF=573b4a0 ./scripts/build_sdk_from_source.sh
-#   PS4_SDK_REF=573b4a0 PS4_SDK_DEST=~/ps4-payload-sdk ./scripts/build_sdk_from_source.sh
+#   PS4_SDK_REF=ec40489 ./scripts/build_sdk_from_source.sh
+#   PS4_SDK_REF=ec40489 PS4_SDK_DEST=~/ps4-payload-sdk ./scripts/build_sdk_from_source.sh
 #
 # Then build the daemon against it:
 #   PS4_PAYLOAD_SDK=~/ps4-payload-sdk ./scripts/build_sdk.sh
 set -e
 
-# Pinned to the SDK commit that carries 13.52 and 14.00 offsets. Bump when the
-# SDK lands a release that includes them, then this script can be retired.
-REF="${PS4_SDK_REF:-573b4a0}"
+# Pinned to the SDK commit that carries 13.50, 13.52, 14.00, 14.02 and 14.04
+# offsets. Bump when the SDK lands a release that includes them, then this
+# script can be retired.
+REF="${PS4_SDK_REF:-ec40489}"
 DEST="${PS4_SDK_DEST:-$HOME/ps4-payload-sdk}"
 SRC="${PS4_SDK_SRC:-$HOME/ps4-payload-sdk-src}"
 
@@ -64,7 +65,7 @@ echo "SDK at $(git -C "$SRC" rev-parse --short HEAD) ($(git -C "$SRC" log -1 --f
 # reliable (a 4-byte pattern occurs by chance in a 2 MB binary).
 echo "=== verifying firmware support in SDK source ==="
 missing=""
-for fw in 1350 1352; do
+for fw in 1350 1352 1400 1402 1404; do
   if grep -q "case 0x${fw}:" "$SRC/crt/patch.c" 2>/dev/null; then
     echo "  crt/patch.c  has case 0x${fw}"
   else
@@ -73,7 +74,7 @@ for fw in 1350 1352; do
   fi
 done
 if [ -n "$missing" ]; then
-  echo "FAIL: SDK $REF lacks 13.52 offsets ($missing)."
+  echo "FAIL: SDK $REF lacks required firmware offsets ($missing)."
   echo "      Payloads built against it die before main() with no log."
   echo "      Bump PS4_SDK_REF to a newer SDK commit."
   exit 1

@@ -10,7 +10,7 @@ Key facts (safe to quote):
 - Category: Discord Rich Presence for PlayStation 4 homebrew
 - Runs on: jailbroken PS4 with GoldHEN (installed as a payload)
 - Requires at runtime: only the PS4 — no PC, no Python, no FTP bridge
-- Firmware: 5.05 through 13.52 (confirmed working 9.00–13.52)
+- Firmware: 5.05 through 14.04 (confirmed working 9.00-13.52)
 - Transport: direct TLS 1.2 WebSocket to the Discord gateway
 - Cover art: automatic per-title (Sony TMDB, pkg-zone for homebrew, curated retro list)
 - Timer: console-side SNTP; survives reconnects and restarts

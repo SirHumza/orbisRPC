@@ -9,7 +9,7 @@
   for the Setup app — `OO_PS4_TOOLCHAIN`.
 - The ps4-payload-sdk **built from git** — never the release ZIP. The
   SDK's CRT gates startup on a per-firmware table (`crt/patch.c`), and the
-  v0.9 ZIP predates the 13.52 offsets, so a ZIP-built payload dies before
+  v0.9 ZIP predates the 13.52 and 14.xx offsets, so a ZIP-built payload dies before
   `main()` with no log line. Full story:
   [research/sdk-13.52.md](research/sdk-13.52.md).
 
@@ -71,7 +71,7 @@ design. Daemon-world set only: `libkernel_web.sprx`,
 | Job | What |
 |---|---|
 | `host` | `make -C tests test` (unit), `make -C tests asan` (ASan/UBSan), `python3 tests/e2e_consumer.py` with `ORBISRPC_STRICT_SECRETS=1` (contracts + secret scan). |
-| `sdk-payload` | Checks out the SDK from git, pins it, builds it from source, gates 13.52 offsets, builds the daemon ELF, gates daemon-world linkage, uploads `orbisrpc-test-build` (`orbisrpc_sdk.elf`). |
+| `sdk-payload` | Checks out the SDK from git, pins it, builds it from source, gates 13.50-14.04 offsets, builds the daemon ELF, gates daemon-world linkage, uploads `orbisrpc-test-build` (`orbisrpc_sdk.elf`). |
 | `notify` | Push-only: posts the commit to Discord via the `DISCORD_WEBHOOK_URL` repo secret. Forks without the secret skip instead of failing. |
 
 ## Host tests (`tests/`)

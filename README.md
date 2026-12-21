@@ -41,7 +41,7 @@ For the first run, follow [Token setup](docs/TOKEN_SETUP.md). For updates, repla
 ## Requirements
 
 - Jailbroken PS4 running GoldHEN.
-- Firmware support: **5.05–13.52**. Hardware testing: **9.00–13.52**.
+- Firmware support: **5.05-14.04**. Hardware testing: **9.00-13.52**.
 - Internet access from the console to Discord and title metadata services.
 
 > **Account note:** orbisRPC uses a Discord user session token to set Rich Presence. Discord prohibits automating normal user accounts this way and may invalidate the token or challenge the account. Read [the security notes](SECURITY.md) before use. Never share your token or `config.json`.
