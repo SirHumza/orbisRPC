@@ -12,19 +12,23 @@ libkernel.so). Running on-console at 192.168.1.136 via elfldr:9021.
   cadence) + inner session loop (12 s poll, 2-hit commit debounce,
   playback queue of one). Re-reads config every cycle; learned titles
   persist via atomic save. Token-4004 waits for a config fix, never exits.
-- `detect.c` — sandbox-mount scan (authoritative ID) + save/appdir/atime
-  signals + eboot-count fast-switch. Name chain: config override ->
-  app.db (SQLite readonly) -> appmeta/sfo/appxml -> Sony TMDB live ->
-  raw-ID fallback. Tri-state unknown-hold, 5-min raw retry.
+- `detect.c` — foreground app id/title id from libSceSystemService
+  (`sceSystemServiceGetAppIdOfBigApp` + `sceLncUtilGetAppTitleId`), with
+  ShellUI scene log for Settings. Name chain (one helper, shared by both
+  entry points): games_cache.json -> config `titles` override -> class index
+  (retro / pkg-zone / Sony TMDB) -> community custom.json (disk-cached 1 day)
+  -> raw-ID fallback. Tri-state unknown-hold, 5-min raw retry.
 - `discord.c`/`ws.c`/`tls.c` — gateway v10, TLS 1.2 ceiling,
   VERIFY_REQUIRED against curated bundle, masked frames, HB ack tracking.
-- `art.c` — mp: proxy via external-assets, pack-pattern fallback,
-  uploaded-key fallback, memory + 7-day disk cache. Home tile: PlayStation
-  logo default; game tile: small system badge.
-- `health.c`/`updater.c`/`manifest.c` — dirty-boot marker, 60 s stable
-  gate, safe mode, signed all-or-nothing staging, boot rollback.
-- `cfg.c`/`lock.c`/`timesync.c` — schema'd fallible config, sysctl-liveness
-  single instance, SNTP wall clock for timer ms.
+- `art.c` — mp: proxy via external-assets (8-slot per-boot url -> mp:
+  cache, JSON-escaped URLs, HTTP status logging), pack-pattern fallback,
+  uploaded-key fallback; a failed POST omits the cover instead of emitting a
+  dangling asset key. Home tile: PlayStation logo default; game tile: small
+  system badge.
+- `health.c`/`updater.c` — dirty-boot marker, 3-strike safe mode; update
+  check is notify-only (no download, no rollback).
+- `cfg.c`/`lock.c`/`timesync.c` — schema'd fallible config, heartbeat-mtime
+  single instance (no process-table walk), SNTP wall clock for timer ms.
 
 ## State machine
 

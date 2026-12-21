@@ -108,10 +108,27 @@ int retro_extract(const char *p, size_t len, const char *pat,
         if(!memcmp(q, pat, strlen(pat))){ hit = q; break; }
     if(!hit) return 0;
     const char *end = p + len;
-    const char *nm = strstr(hit, "\"name\"");
-    const char *cv = strstr(hit, "\"cover\"");
-    if(nm && nm < end) json_grab_value(nm, end, name, name_cap);
-    if(cv && cv < end) json_grab_value(cv, end, url, url_cap);
+    /* Bound the field search to THIS entry's closing brace: a window holds
+     * neighbouring entries, and an entry missing "cover" must not borrow the
+     * next entry's URL (or name). */
+    const char *obj_end = end;
+    int in_str = 0, esc = 0;
+    for(const char *q = hit; q < end; q++){
+        char ch = *q;
+        if(in_str){
+            if(esc) esc = 0;
+            else if(ch == '\\') esc = 1;
+            else if(ch == '"') in_str = 0;
+        } else if(ch == '"') in_str = 1;
+        else if(ch == '}'){ obj_end = q; break; }
+    }
+    const char *nm = NULL, *cv = NULL;
+    for(const char *q = hit; q < obj_end; q++){
+        if(!nm && q + 6 <= obj_end && !memcmp(q, "\"name\"", 6)) nm = q;
+        if(!cv && q + 7 <= obj_end && !memcmp(q, "\"cover\"", 7)) cv = q;
+    }
+    if(nm) json_grab_value(nm, obj_end, name, name_cap);
+    if(cv) json_grab_value(cv, obj_end, url, url_cap);
     return name[0] ? 1 : 0;
 }
 
@@ -151,7 +168,7 @@ static int retro_fetch_scan(const char *path, const char *pat,
         "Accept: application/json\r\nConnection: close\r\n\r\n",
         path, RETRO_HOST);
     if(rl <= 0 || rl >= (int)sizeof req || tls_write(t, req, (size_t)rl) < 0){
-        tls_free(t); close(fd); return -1;
+        tls_free(t); return -1;
     }
 
     static char win[RETRO_HDR_MAX + RETRO_CHUNK + RETRO_TAIL];
@@ -199,7 +216,6 @@ static int retro_fetch_scan(const char *path, const char *pat,
 
 done:
     tls_free(t);
-    close(fd);
     return rc;
 }
 #else /* host test build: no sockets, so the lookup always misses. The pure

@@ -248,5 +248,14 @@ void tls_free(tls_ctx_t *t){
     mbedtls_x509_crt_free(&t->ca);
     mbedtls_ctr_drbg_free(&t->rng);
     mbedtls_entropy_free(&t->ent);
+    /* tls_free owns the fd it was handed: every transport path used to leak
+     * it (art/pkgzone/updater/ws never closed separately). */
+    if(t->fd >= 0){
+#ifdef ORBISRPC_SDK_PAYLOAD
+        close(t->fd);
+#else
+        sceNetSocketClose(t->fd);
+#endif
+    }
     free(t);
 }

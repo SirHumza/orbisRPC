@@ -90,13 +90,14 @@ int fw_version(char *out, size_t cap){
         snprintf(out, cap, "%s", s);
         return 0;
     }
-    /* Fall back to the packed BCD-ish value: major<<40 | minor<<32.
-     * Shift on a 64-bit copy: shifting a uint32_t by 40 would be undefined. */
-    uint64_t v = (uint64_t)info.version;
-    uint8_t major = (uint8_t)(v >> 40);
-    uint8_t minor = (uint8_t)(v >> 32);
-    if((major & 0x0f) <= 9 && (major >> 4) <= 9 &&
-       (minor & 0x0f) <= 9 && (minor >> 4) <= 9 && major){
+    /* Fallback when the string is empty: the packed field is 32-bit with
+     * major in the high byte and minor in the next byte (BCD-ish, e.g.
+     * 0x09000000 -> "9.00", 0x13520000 -> "13.52"). */
+    uint32_t v = info.version;
+    uint8_t major = (uint8_t)((v >> 24) & 0xff);
+    uint8_t minor = (uint8_t)((v >> 16) & 0xff);
+    if(major && (major & 0x0f) <= 9 && (major >> 4) <= 9 &&
+       (minor & 0x0f) <= 9 && (minor >> 4) <= 9){
         snprintf(out, cap, "%x.%02x", major, minor);
         return 0;
     }

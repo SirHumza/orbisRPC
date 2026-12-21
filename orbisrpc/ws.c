@@ -214,15 +214,18 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
      * module needed). Socket is NBIO; tls_start pumps it with a deadline. */
     w->tls = tls_start(fd, host);
     if(!w->tls){ goto fail; }
-    /* HTTP Upgrade handshake. Desktop-client UA, NO Origin header (native
-     * clients don't send Origin to the gateway). Host has no :port —
-     * browsers never send the default-port suffix and the front side
-     * ignores requests it can't route. */
+    /* HTTP Upgrade handshake. Match the desktop-client fingerprint sent in
+     * IDENTIFY: same Electron/Chrome UA, Chromium-style Origin, no default
+     * port suffix on Host. Do NOT advertise permessage-deflate: the frame
+     * parser reads raw text frames, and a negotiated extension would make
+     * the gateway compress them. */
     char req[640]; int n=snprintf(req,sizeof req,
         "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) discord/1.0.9175 Chrome/122.0.6261.112 Electron/30.0.8 "
+        "(KHTML, like Gecko) discord/1.0.9216 Chrome/138.0.7204.251 Electron/37.6.0 "
         "Safari/537.36\r\n"
+        "Accept-Language: en-US,en;q=0.9\r\n"
+        "Origin: https://discord.com\r\n"
         "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
         resource?resource:"/", host, key);
     if(n < 0 || (size_t)n >= sizeof req){
@@ -268,16 +271,18 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     log_msg("ws: connected (handshake ok)");
     return 0;
 fail:
-    tls_free((tls_ctx_t*)w->tls); w->tls=NULL;
+    if(w->tls){
+        tls_free((tls_ctx_t*)w->tls); w->tls=NULL; /* closes w->fd */
+    } else {
 #ifdef ORBISRPC_SDK_PAYLOAD
-    if(w->fd >= 0) close(w->fd);
+        if(w->fd >= 0) close(w->fd);
 #else
-    if(w->fd >= 0)  sceNetSocketClose(w->fd);
+        if(w->fd >= 0)  sceNetSocketClose(w->fd);
 #endif
+    }
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
     memset(w->rotated_token, 0, sizeof w->rotated_token);
-    memset(w->qos_token, 0, sizeof w->qos_token);
     memset(&w->env, 0, sizeof w->env);
     ws_frag_reset(&w->fragments);
     w->connected=0; w->tls=NULL; w->fd=-1; w->sock=-1;
@@ -286,7 +291,7 @@ fail:
 
 int ws_send_text(ws_t *w, const char *msg, size_t len){
     if(!w || !w->connected || (!msg && len)) return -1;
-    if(len > 16384){ log_msg("ws frame too big (%zu); refusing", len); return -1; }
+    if(len > 32768){ log_msg("ws frame too big (%zu); refusing", len); return -1; }
     unsigned char mk[4]; next_mask(mk);
     unsigned char hdr[14]; size_t f=0;
     hdr[f++]=0x81; /* FIN | text */
@@ -357,8 +362,7 @@ static void ws_capture_token(ws_t *w){
     if(!ws_env_is_ready(&w->env)){
         if(w->env.have_op && w->env.have_t){
             memset(w->env.auth_token, 0, sizeof w->env.auth_token);
-            memset(w->env.qos_token, 0, sizeof w->env.qos_token);
-            w->env.have_auth_token = w->env.have_qos_token = 0;
+            w->env.have_auth_token = 0;
         }
         return;
     }
@@ -367,12 +371,6 @@ static void ws_capture_token(ws_t *w){
     else {
         memset(w->env.auth_token, 0, sizeof w->env.auth_token);
         w->env.have_auth_token = 0;
-    }
-    if(!w->qos_token[0])
-        ws_env_take_qos_token(&w->env, w->qos_token, sizeof w->qos_token);
-    else {
-        memset(w->env.qos_token, 0, sizeof w->env.qos_token);
-        w->env.have_qos_token = 0;
     }
 }
 
@@ -532,10 +530,14 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                             ws_frag_reset(&w->fragments);
                             return -3;
                         }
+                        /* Feed the envelope/token scraper for EVERY message,
+                         * not just ones bigger than the caller's buffer: a
+                         * READY that fits in 2 KB can still carry a rotated
+                         * auth_token. */
+                        ws_env_init(&w->env);
+                        ws_env_feed(&w->env, message, message_len);
+                        ws_capture_token(w);
                         if(message_len >= cap){
-                            ws_env_init(&w->env);
-                            ws_env_feed(&w->env, message, message_len);
-                            ws_capture_token(w);
                             size_t n = ws_env_render(&w->env, buf, cap);
                             ws_frag_reset(&w->fragments);
                             if(opcode_out)*opcode_out=1;
@@ -623,23 +625,17 @@ int ws_close(ws_t *w){
     if(!w->connected){
         if(w->rbuf) memset(w->rbuf, 0, w->rcap);
         free(w->rbuf); w->rbuf=NULL; w->rcap=0; w->rlen=0; w->rpos=0;
-        memset(w->rotated_token, 0, sizeof w->rotated_token);
-        memset(w->qos_token, 0, sizeof w->qos_token);
-        memset(&w->env, 0, sizeof w->env);
+            memset(&w->env, 0, sizeof w->env);
         ws_frag_reset(&w->fragments);
         return 0;
     }
     ws_send_control(w, 0x8, NULL, 0); /* best-effort masked CLOSE */
-    tls_free((tls_ctx_t*)w->tls);
-#ifdef ORBISRPC_SDK_PAYLOAD
-    close(w->fd);
-#else
-    sceNetSocketClose(w->fd);
-#endif
+    tls_free((tls_ctx_t*)w->tls);     /* closes w->fd */
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
-    memset(w->rotated_token, 0, sizeof w->rotated_token);
-    memset(w->qos_token, 0, sizeof w->qos_token);
+    /* rotated_token is deliberately NOT cleared here: the daemon persists it
+     * after the tick that returned the close, and clearing it on ws_close
+     * lost a captured rotation. discord_clear_credentials() wipes it. */
     memset(&w->env, 0, sizeof w->env);
     ws_frag_reset(&w->fragments);
     w->connected=0; w->sock=-1; w->tls=NULL; w->fd=-1; w->rlen=0; w->rpos=0;

@@ -23,7 +23,6 @@
 #include "log.h"
 #include "tmdb.h"
 #include "clock.h"
-#include "procwalk.h"
 #include "bigapp.h"
 #include "pkgzone.h"
 #include "gamecache.h"
@@ -418,6 +417,76 @@ static long scan_recent_titleid(char *out, size_t cap){
 }
 #endif /* scan_recent_titleid unused in SDK builds */
 
+
+/* Single title-name resolution chain shared by detect_current_game() and
+ * detect_name_for_title():
+ *   games_cache.json -> config titles -> class index (retro / pkgzone / TMDB)
+ *   -> community custom.json list.
+ * Each class of title id has exactly one index that knows it; only the
+ * final custom list is tried for anything still unresolved.
+ * Returns 1 and fills out_name (+ s_last_art) on a real name, 0 on a miss. */
+static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
+                              const char **src_out){
+    if(src_out) *src_out = "tmdb";
+    char art[CUSTOM_MAX_URL] = "";
+    char cc_art[256] = "";
+    if(gamecache_get(titleId, out_name, cap, cc_art, sizeof cc_art)){
+        if(cc_art[0]){
+            strncpy(s_last_art, cc_art, sizeof s_last_art - 1);
+            s_last_art[sizeof s_last_art - 1] = 0;
+        }
+        log_msg("name: %s via games_cache%s", out_name,
+                cc_art[0] ? " (+art)" : " (no art)");
+        if(src_out) *src_out = "cache";
+        return 1;
+    }
+    if(cfg_title(&g_cfg, titleId, out_name, cap) == 0){
+        log_msg("name: %s via config", out_name);
+        if(src_out) *src_out = "config";
+        return 1;
+    }
+    int want_retro  = g_cfg.retro_enabled && retro_wants(titleId);
+    int try_pkgzone = !want_retro && g_cfg.pkgzone_enabled && pkgzone_wants(titleId);
+    int named = 0;
+    if(want_retro){
+        if(retro_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+            named = 1;
+            if(src_out) *src_out = "retro";
+        } else {
+            log_msg("retro: %s not found in any index", titleId);
+        }
+    } else if(try_pkgzone){
+        if(pkgzone_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+            named = 1;
+            if(src_out) *src_out = "pkgzone";
+        }
+    } else if(tmdb_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+        named = 1;
+        if(src_out) *src_out = "tmdb";
+    }
+    if(!named && g_cfg.custom_enabled){
+        char cart[CUSTOM_MAX_URL] = "";
+        if(custom_resolve(titleId, out_name, cap, cart, sizeof cart) == 0){
+            named = 1;
+            if(src_out) *src_out = "custom";
+            strncpy(art, cart, sizeof art - 1);
+            art[sizeof art - 1] = 0;
+        }
+    }
+    if(named){
+        if(art[0]){
+            strncpy(s_last_art, art, sizeof s_last_art - 1);
+            s_last_art[sizeof s_last_art - 1] = 0;
+        }
+        /* Fresh network resolve: persist name + art so the next boot works
+         * offline. Cache/config hits returned above and are not rewritten. */
+        gamecache_put(titleId, out_name, s_last_art, src_out ? *src_out : "tmdb");
+    } else {
+        s_last_art[0] = 0;
+    }
+    return named;
+}
+
 int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap){
     if(!out_name || cap==0) return -1;
     out_name[0] = 0;
@@ -468,100 +537,19 @@ int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap
         if(resolve_reuse(titleId, out_name, cap, &cached_ok) && cached_ok){
             log_dbg("name: %s via cache", out_name);
             named = 1;
-        }
-        /* games_cache.json persists BOTH the name and the cover URL, so
-         * it is consulted before any network call. A title resolved on an
-         * earlier boot arrives with its art attached; without this, art is
-         * RAM-only and the presence falls through to a pack URL that may
-         * not exist, which is exactly the missing-icon symptom. */
-        char cc_art[256] = "";
-        if(!named && gamecache_get(titleId, out_name, cap, cc_art, sizeof cc_art)){
-            named = 1;
-            if(cc_art[0]){
-                strncpy(s_last_art, cc_art, sizeof s_last_art-1);
-                s_last_art[sizeof s_last_art-1] = 0;
+        } else {
+            named = resolve_name_chain(titleId, out_name, cap, NULL);
+            if(!named){
+                strncpy(out_name, titleId, cap-1); out_name[cap-1]=0;
+                /* Every source missed. Without this line the presence just
+                 * shows a bare title id and there is no way to tell a network
+                 * failure from a genuinely unknown title. */
+                log_msg("name: %s UNRESOLVED (tried: games_cache, config, %s%s)",
+                        titleId, retro_wants(titleId) ? "retro" : "tmdb/pkgzone",
+                        g_cfg.custom_enabled ? ", custom" : "");
             }
-            log_msg("name: %s via games_cache%s", out_name,
-                    cc_art[0] ? " (+art)" : " (no art)");
+            resolve_remember(titleId, out_name, named ? s_last_art : "", named);
         }
-        /* config.json titles are still READ: hand-edited overrides win, and
-         * names learned before games_cache existed keep resolving. The daemon
-         * no longer writes here -- that is games_cache.json now. */
-        if(!named && cfg_title(&g_cfg, titleId, out_name, cap)==0){ named=1; log_msg("name: %s via config", out_name); }
-        /* Three mutually exclusive sources, one per class of title id:
-         *   CUSA*  -> Sony TMDB
-         *   retro  -> retro-games (ps1.json, then ps2.json, then psp.json)
-         *   else   -> pkg-zone (homebrew)
-         * Never chained: each class has exactly one index that knows it, so
-         * asking a second one costs a full TLS handshake for a guaranteed
-         * miss. This is what let SCUS97399 hammer pkg-zone at 1 Hz. */
-        int want_retro    = (!named && g_cfg.retro_enabled && retro_wants(titleId));
-        int try_pkgzone   = (!named && !want_retro && g_cfg.pkgzone_enabled
-                             && pkgzone_wants(titleId));
-        if(!named && !try_pkgzone && !want_retro){
-            char art[256] = "";
-            if(tmdb_resolve(titleId, out_name, cap, art, sizeof art)==0){
-                named = 1;
-                strncpy(s_last_art, art, sizeof s_last_art-1);
-            } else s_last_art[0] = 0;
-        }
-        /* Homebrew: no on-box source and no TMDB entry, so this is the only
-         * chance at a real name. Failure is silent by design: the raw title id
-         * below is a perfectly good fallback. */
-        if(try_pkgzone){
-            char art[256] = "";
-            if(pkgzone_resolve(titleId, out_name, cap, art, sizeof art)==0){
-                named = 1;
-                strncpy(s_last_art, art, sizeof s_last_art-1);
-                s_last_art[sizeof s_last_art-1] = 0;
-            }
-        }
-        /* Retro: fetches each platform index in turn (ps1 -> ps2 -> psp) and
-         * stops at the first hit. An index miss is normal, not an error, so
-         * only a hard failure is logged. */
-        if(want_retro){
-            char art[RETRO_MAX_URL] = "";
-            if(retro_resolve(titleId, out_name, cap, art, sizeof art)==0){
-                named = 1;
-                if(art[0]){
-                    strncpy(s_last_art, art, sizeof s_last_art-1);
-                    s_last_art[sizeof s_last_art-1] = 0;
-                }
-            }
-        }
-        /* Community list: the final fallback, and the only arm with no prefix
-         * gate. pkg-zone misses on apps it does not carry, and retro only tries
-         * known retro prefixes, so this is what catches the long tail that
-         * neither can enumerate. */
-        int from_custom = 0;
-        if(!named && g_cfg.custom_enabled){
-            char art[CUSTOM_MAX_URL] = "";
-            if(custom_resolve(titleId, out_name, cap, art, sizeof art)==0){
-                named = 1;
-                from_custom = 1;
-                if(art[0]){
-                    strncpy(s_last_art, art, sizeof s_last_art-1);
-                    s_last_art[sizeof s_last_art-1] = 0;
-                }
-            }
-        }
-        /* Only a genuine resolve is worth keeping. detect_last_ok() is 0 for
-         * a raw-id fallback, so a network miss never poisons the cache. */
-        if(named && detect_last_ok())
-            gamecache_put(titleId, out_name, s_last_art,
-                          from_custom ? "custom"
-                          : want_retro ? "retro"
-                          : try_pkgzone ? "pkgzone" : "tmdb");
-        if(!named){
-            strncpy(out_name, titleId, cap-1); out_name[cap-1]=0;
-            /* Every source missed. Without this line the presence just shows
-             * a bare title id and there is no way to tell a network failure
-             * from a genuinely unknown title. */
-            log_msg("name: %s UNRESOLVED (tried: config, %s%s)",
-                    titleId, want_retro ? "retro" : try_pkgzone ? "pkgzone" : "tmdb",
-                    g_cfg.custom_enabled ? ", custom" : "");
-        }
-        resolve_remember(titleId, out_name, s_last_art, named);
     }else{
         remember_titleid("");
         s_last_art[0] = 0;
@@ -583,42 +571,10 @@ int detect_name_for_title(const char *titleId, char *out_name, size_t cap){
         log_dbg("name: %s via cache", out_name);
         return 0;
     }
-    if(cfg_title(&g_cfg, titleId, out_name, cap)==0){ log_msg("name: %s via config", out_name); resolve_remember(titleId, out_name, "", 1); return 0; }
-    {
-        char art[256] = "";
-        if(tmdb_resolve(titleId, out_name, cap, art, sizeof art)==0){
-            strncpy(s_last_art, art, sizeof s_last_art-1);
-            resolve_remember(titleId, out_name, art, 1);
-            return 0; /* tmdb_resolve already logged */
-        }
-        s_last_art[0] = 0;
+    int named = resolve_name_chain(titleId, out_name, cap, NULL);
+    if(!named){
+        strncpy(out_name, titleId, cap-1); out_name[cap-1]=0;
     }
-    /* Same three-way split as detect_name_for_app(): CUSA -> TMDB, retro ->
-     * retro-games, everything else -> pkg-zone. */
-    if(g_cfg.retro_enabled && retro_wants(titleId)){
-        char art[RETRO_MAX_URL] = "";
-        if(retro_resolve(titleId, out_name, cap, art, sizeof art)==0){
-            if(art[0]){
-                strncpy(s_last_art, art, sizeof s_last_art-1);
-                s_last_art[sizeof s_last_art-1] = 0;
-            }
-            resolve_remember(titleId, out_name, art, 1);
-            return 0;
-        }
-        /* Every platform index missed. Fall through to the raw id. */
-        log_msg("retro: %s not found in any index", titleId);
-    } else if(g_cfg.pkgzone_enabled && pkgzone_wants(titleId)){
-        char art[256] = "";
-        if(pkgzone_resolve(titleId, out_name, cap, art, sizeof art)==0){
-            if(art[0]){
-                strncpy(s_last_art, art, sizeof s_last_art-1);
-                s_last_art[sizeof s_last_art-1] = 0;
-            }
-            resolve_remember(titleId, out_name, art, 1);
-            return 0;
-        }
-    }
-    strncpy(out_name, titleId, cap-1); out_name[cap-1]=0;
-    resolve_remember(titleId, out_name, "", 0);
+    resolve_remember(titleId, out_name, named ? s_last_art : "", named);
     return 0;
 }

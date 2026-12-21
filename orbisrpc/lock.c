@@ -1,102 +1,85 @@
-/* lock.c - pid lockfile with stale detection. No flock on PS4 libc,
- * so use atomic create (O_CREAT|O_EXCL) + process-table liveness
- * (sysctl, no signals needed in spawned context). */
+/* lock.c - single-instance lockfile with heartbeat staleness.
+ *
+ * Atomic create (O_CREAT|O_EXCL) claims the lock; the holder rewrites the
+ * file every few seconds (lock_heartbeat, called from the daemon's 1-second
+ * sleep loop). A lock whose mtime is older than LOCK_STALE_S is abandoned.
+ * No process-table walking and no signals: both are unreliable inside a
+ * payload process and drifted across firmware versions. */
 #include "lock.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
-#ifdef ORBISRPC_SDK_PAYLOAD
-#include <sys/types.h>
-#include <sys/sysctl.h>
-#include "procwalk.h"
-/* Is `pid` still a live spawned payload?
- *
- * Field offsets inside a kinfo_proc record are not self-describing and shift
- * between firmwares, so a name-plus-offset lookup silently fails on newer
- * firmware: it reports live peers as dead, so a second daemon reclaims the
- * lock while the first is still running and both fight over the gateway
- * (observed on 13.52 as doubled + torn log lines and dueling sessions).
- *
- * Narrow to the record whose name is exactly "Payload" (unambiguous), then
- * look for the pid anywhere inside it. If no record carries that name the
- * daemon may run under another comm, so fall back to scanning every
- * well-formed record for the pid instead of declaring it dead.
- * Spelled-out bias: a false positive only costs an unnecessary stand-down,
- * a false negative costs two daemons, so err toward matching. */
-static int pid_live(int pid){
-    if(pid <= 0 || pid == (int)getpid()) return 0;
-    int mib[4] = { 1, 14, 8, 0 };
-    size_t sz = 0;
-    if(sysctl(mib, 4, NULL, &sz, NULL, 0) != 0) return 0;
-    static unsigned char buf[256*1024];
-    if(sz > sizeof buf) return 1; /* huge table: assume live, fail closed */
-    if(sysctl(mib, 4, buf, &sz, NULL, 0) != 0) return 0;
-    const unsigned char *rec = NULL;
-    size_t recsz = 0;
-    /* rc -1 = unreadable table: fail closed, assume a peer holds the lock */
-    int rc = procwalk_find_comm(buf, sz, "Payload", &rec, &recsz);
-    if(rc == -1) return 1;
-    if(rc == 0) return procwalk_record_has_i32(rec, recsz, pid);
-    /* No "Payload" record at all (-2): the holder may live under another
-     * comm. A table-wide pid hit still reads as live; -1 (malformed)
-     * also reads as live. Only a clean walk with no hit reads as dead. */
-    return procwalk_any_record_has_i32(buf, sz, pid) != 0;
-}
-#else
-#include <signal.h>
-static int pid_live(int pid){
-    if(pid == (int)getpid()) return 0; /* own stale lock: never "live" */
-    if(kill(pid, 0) == 0) return 1;
-    if(errno == EPERM) return 1;
-    return 0;
-}
-#endif
+#include <sys/stat.h>
+#include <time.h>
 
 static int s_held = 0;
+static time_t s_last_touch = 0;
 
-int lock_acquire(void){
-    int fd = open(LOCK_PATH, O_CREAT|O_EXCL|O_WRONLY, 0644);
-    if(fd >= 0){
-        char b[32];
-        int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
-        if(n > 0) (void)write(fd, b, (size_t)n);
-        close(fd);
-        s_held = 1;
-        return 0;
-    }
-    /* Exists: check liveness of the holder. */
+static void write_pid(int fd){
+    char b[32];
+    int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
+    if(n > 0) (void)!write(fd, b, (size_t)n);
+}
+
+static int read_pid(void){
     FILE *f = fopen(LOCK_PATH, "rb");
-    if(!f) return -1;
+    if(!f) return 0;
     int pid = 0;
     if(fscanf(f, "%d", &pid) != 1) pid = 0;
     fclose(f);
-    if(pid_live(pid)) return 1; /* live peer: stand down */
-    /* Stale (holder dead or unreadable pid): reclaim. */
-    remove(LOCK_PATH);
-    fd = open(LOCK_PATH, O_CREAT|O_EXCL|O_WRONLY, 0644);
-    if(fd < 0){
-        /* Lost the race: re-check once — a live peer may hold it now. */
-        f = fopen(LOCK_PATH, "rb");
-        if(f){
-            pid = 0;
-            if(fscanf(f, "%d", &pid) != 1) pid = 0;
-            fclose(f);
-            if(pid_live(pid)) return 1;
+    return pid;
+}
+
+int lock_is_stale(long age_s){
+    return age_s < 0 || age_s >= LOCK_STALE_S;
+}
+
+int lock_acquire(void){
+    s_held = 0;
+    s_last_touch = 0;
+    for(int attempt = 0; attempt < 2; attempt++){
+        int fd = open(LOCK_PATH, O_CREAT|O_EXCL|O_WRONLY, 0644);
+        if(fd >= 0){
+            write_pid(fd);
+            close(fd);
+            s_held = 1;
+            s_last_touch = time(NULL);
+            return 0;
         }
-        return -1;
+        if(errno != EEXIST) return -1;
+        struct stat st;
+        if(stat(LOCK_PATH, &st) != 0){
+            if(errno == ENOENT) continue; /* released between open and stat */
+            return -1;
+        }
+        long age = (long)(time(NULL) - st.st_mtime);
+        if(!lock_is_stale(age)) return 1; /* live peer: stand down */
+        /* Stale. Re-check that the file we are about to remove is the same
+         * inode we just judged dead, so a peer reclaiming the lock in the
+         * meantime is not unlinked. */
+        struct stat st2;
+        if(stat(LOCK_PATH, &st2) == 0 && st2.st_ino == st.st_ino && st2.st_mtime == st.st_mtime)
+            remove(LOCK_PATH);
     }
-    {
-        char b[32];
-        int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
-        if(n > 0) (void)write(fd, b, (size_t)n);
-        close(fd);
-    }
-    s_held = 1;
-    return 0;
+    return -1;
+}
+
+void lock_heartbeat(void){
+    if(!s_held) return;
+    time_t now = time(NULL);
+    if(now >= s_last_touch && now - s_last_touch < LOCK_HEARTBEAT_S) return;
+    int fd = open(LOCK_PATH, O_WRONLY|O_TRUNC);
+    if(fd < 0) return;
+    write_pid(fd);
+    close(fd);
+    s_last_touch = now;
 }
 
 void lock_release(void){
-    if(s_held){ remove(LOCK_PATH); s_held = 0; }
+    if(!s_held) return;
+    /* Only remove the lock if it still names us; never delete a successor's. */
+    if(read_pid() == (int)getpid()) remove(LOCK_PATH);
+    s_held = 0;
 }

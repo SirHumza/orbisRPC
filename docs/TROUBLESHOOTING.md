@@ -35,6 +35,13 @@ fails, the daemon keeps the latest accepted value in memory and retries later.
 This cannot guarantee Discord will accept a user token or prevent account
 security checks. A token has full account access; do not share it or the config.
 
+The gateway IDENTIFY, WebSocket upgrade and `external-assets` REST call all
+present the same full desktop-client fingerprint (Electron user agent,
+`capabilities`, `X-Super-Properties`, launch IDs). A sparse bot-like IDENTIFY
+can make Discord invalidate an otherwise valid user token with 4004. The
+activity also sends `"platform":"ps4"` so Discord renders the
+"Playing on PlayStation" header.
+
 ## TLS verification fails
 
 Check the PS4 date and time and the daemon log. A wrong clock can make valid

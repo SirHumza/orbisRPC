@@ -3,8 +3,8 @@
 #define DAEMON_H
 #include <stddef.h>
 #include <stdint.h>
-/* Returns 0 on clean stop, 1 on missing/invalid configuration, or 2 when
- * Discord rejects the token with close code 4004. */
+/* Returns 0 on clean stop, 1 on missing/invalid configuration. A 4004
+ * rejection does not exit: the loop parks until the config token changes. */
 int daemon_run(void);
 void daemon_request_stop(void);
 void daemon_clear_stop(void);

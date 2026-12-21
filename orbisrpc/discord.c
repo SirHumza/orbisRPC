@@ -28,6 +28,12 @@
 #define GW_PORT 443
 #define GW_PATH "/?v=10&encoding=json"
 
+/* Keep AUTH_TOKEN_REFRESH off. See discord.h: requesting it lets Discord
+ * rotate the user token in READY and invalidate the copy the desktop client
+ * still holds, which logs the user out. */
+_Static_assert((DISCORD_GW_CAPABILITIES & DISCORD_GW_CAP_AUTH_TOKEN_REFRESH) == 0,
+               "IDENTIFY must not request AUTH_TOKEN_REFRESH");
+
 static void make_key(char *out){
     unsigned char b[16];
     memset(b, 0, sizeof b);
@@ -154,7 +160,12 @@ static int valid_gateway_json(const char *json){
 static int rx_frame(discord_t *d, char *buf, size_t cap, int *op, int *fin, int64_t deadline){
     for(;;){
         int nr=ws_recv_frame(&d->ws,buf,cap,op,fin);
-        if(nr==-3){ log_msg("skipped oversized gateway frame"); continue; }
+        if(nr==-3){
+            log_msg("skipped oversized gateway frame");
+            if(orbis_mono_s()>deadline) return -4;
+            usleep(50000);
+            continue;
+        }
         if(nr!=0) return nr;
         if(orbis_mono_s()>deadline) return -4;
         usleep(50000);
@@ -166,49 +177,111 @@ static int close_status_payload(const char *buf, int len, unsigned *code){
                                   code);
 }
 
-jl_val_t *discord_build_identify(const char *token, const char *qos_token){
+/* Session identifiers a real desktop client generates per launch: random
+ * UUID v4 strings for client_launch_id and launch_signature. */
+static void make_uuid(char out[37]){
+    unsigned char b[16];
+    memset(b, 0, sizeof b);
+    int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
+    if(fd >= 0){
+        while(got < sizeof b){
+            long r = read(fd, (char *)b + got, sizeof b - got);
+            if(r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+    }
+    if(got < sizeof b){
+        /* Short read or no urandom: fill the rest from the time-mixed
+         * fallback so a UUID is never all-zero. */
+        uint32_t t = random_u32();
+        for(size_t i = got; i < sizeof b; i++, t = t*1664525u + 1013904223u)
+            b[i] = (unsigned char)(t >> 24);
+    }
+    b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);
+    static const char hex[] = "0123456789abcdef";
+    int p = 0;
+    for(int i = 0; i < 16; i++){
+        if(i == 4 || i == 6 || i == 8 || i == 10) out[p++] = '-';
+        out[p++] = hex[b[i] >> 4];
+        out[p++] = hex[b[i] & 0x0F];
+    }
+    out[p] = 0;
+}
+
+jl_val_t *discord_build_identify(const char *token){
     if(!token || !token[0]) return NULL;
+    char launch_id[37], launch_sig[37];
+    make_uuid(launch_id);
+    make_uuid(launch_sig);
     jl_val_t *root=jl_new_object();
     if(!root) return NULL;
     jl_obj_set(root,"op",jl_new_int(2));
     jl_val_t *dd=jl_new_object();
     if(!dd){ jl_free(root); return NULL; }
     jl_obj_set(dd,"token",jl_new_string(token));
+    if(!jl_obj_get(dd,"token")){ jl_free(dd); jl_free(root); return NULL; }
+    /* Mirror a real Discord desktop-client IDENTIFY. A sparse properties
+     * block (os/browser/device only) and a missing capabilities bitfield is
+     * a bot-like anomaly. Capabilities MUST NOT include AUTH_TOKEN_REFRESH
+     * (bit 8): that is what rotates/invalidates the desktop token. */
+    jl_obj_set(dd,"capabilities",jl_new_int((int)DISCORD_GW_CAPABILITIES));
     jl_val_t *pp=jl_new_object();
     if(!pp){ jl_free(dd); jl_free(root); return NULL; }
-    jl_obj_set(pp,"os",jl_new_string("windows"));
+    jl_obj_set(pp,"os",jl_new_string("Windows"));
     jl_obj_set(pp,"browser",jl_new_string("Discord Client"));
-    jl_obj_set(pp,"device",jl_new_string(""));
+    jl_obj_set(pp,"release_channel",jl_new_string("stable"));
+    jl_obj_set(pp,"client_version",jl_new_string("1.0.9216"));
+    jl_obj_set(pp,"os_version",jl_new_string("10.0.26200"));
+    jl_obj_set(pp,"os_arch",jl_new_string("x64"));
+    jl_obj_set(pp,"app_arch",jl_new_string("x64"));
+    jl_obj_set(pp,"system_locale",jl_new_string("en-US"));
+    jl_obj_set(pp,"has_client_mods",jl_new_bool(0));
+    jl_obj_set(pp,"client_launch_id",jl_new_string(launch_id));
+    jl_obj_set(pp,"browser_user_agent",
+        jl_new_string("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) discord/1.0.9216 Chrome/138.0.7204.251 "
+                      "Electron/37.6.0 Safari/537.36"));
+    jl_obj_set(pp,"browser_version",jl_new_string("37.6.0"));
+    jl_obj_set(pp,"os_sdk_version",jl_new_string("26200"));
+    jl_obj_set(pp,"client_build_number",jl_new_int(474029));
+    jl_obj_set(pp,"native_build_number",jl_new_int(72385));
+    jl_obj_set(pp,"client_event_source",jl_new_null());
+    jl_obj_set(pp,"launch_signature",jl_new_string(launch_sig));
+    jl_obj_set(pp,"client_app_state",jl_new_string("focused"));
+    jl_obj_set(pp,"is_fast_connect",jl_new_bool(0));
+    jl_obj_set(pp,"gateway_connect_reasons",jl_new_string("AppSkeleton"));
     jl_obj_set(dd,"properties",pp);
+    jl_val_t *cs=jl_new_object();
+    if(!cs){ jl_free(dd); jl_free(root); return NULL; }
+    jl_obj_set(cs,"guild_versions",jl_new_object());
+    jl_obj_set(dd,"client_state",cs);
+    jl_obj_set(dd,"compress",jl_new_bool(0));
     jl_val_t *pr=jl_new_object();
     if(!pr){ jl_free(dd); jl_free(root); return NULL; }
     jl_obj_set(pr,"status",jl_new_string("online"));
+    jl_obj_set(pr,"since",jl_new_int(0));
     jl_obj_set(pr,"activities",jl_new_array());
     jl_obj_set(pr,"afk",jl_new_bool(0));
-    jl_obj_set(pr,"since",jl_new_null());
     jl_obj_set(dd,"presence",pr);
-    if(qos_token && qos_token[0])
-        jl_obj_set(dd,"qos_token",jl_new_string(qos_token));
     jl_obj_set(root,"d",dd);
     return root;
 }
 
 jl_val_t *discord_build_heartbeat(int seq){
     jl_val_t *root = jl_new_object();
-    jl_val_t *d = jl_new_object();
-    jl_val_t *qos = jl_new_object();
-    if(!root || !d || !qos){ jl_free(root); jl_free(d); jl_free(qos); return NULL; }
+    if(!root) return NULL;
     jl_obj_set(root, "op", jl_new_int(1));
-    jl_obj_set(d, "seq", seq > 0 ? jl_new_int(seq) : jl_new_null());
-    jl_obj_set(qos, "active", jl_new_bool(1));
-    jl_obj_set(qos, "reasons", jl_new_array());
-    jl_obj_set(d, "qos", qos);
-    jl_obj_set(root, "d", d);
+    /* Gateway heartbeat d is the last sequence integer, or null before the
+     * first dispatch. An object wrapper is nonstandard. */
+    jl_obj_set(root, "d", seq > 0 ? jl_new_int(seq) : jl_new_null());
     return root;
 }
 
-static int send_identify(discord_t *d, const char *token, const char *qos_token){
-    jl_val_t *root=discord_build_identify(token, qos_token);
+static int send_identify(discord_t *d, const char *token){
+    jl_val_t *root=discord_build_identify(token);
     if(!root) return -1;
     char *s=jl_stringify(root); jl_free(root);
     if(!s) return -1;
@@ -219,21 +292,16 @@ static int send_identify(discord_t *d, const char *token, const char *qos_token)
 
 static int heartbeat_send(discord_t *d, int64_t now);
 
-int discord_connect(discord_t *d, const char *token, const char *qos_token){
+int discord_connect(discord_t *d, const char *token){
     if(!d) return -1;
     memset(d,0,sizeof(*d));
     if(!token || !token[0]) return -1;
-    if(strlen(token) >= sizeof d->token ||
-       (qos_token && strlen(qos_token) >= sizeof d->qos_token)){
+    if(strlen(token) >= sizeof d->token){
         log_msg("discord: credential exceeds session capacity");
         return -1;
     }
     strncpy(d->token, token, sizeof d->token-1);
     d->token[sizeof d->token-1] = 0;
-    if(qos_token && qos_token[0]){
-        strncpy(d->qos_token, qos_token, sizeof d->qos_token - 1);
-        d->qos_token[sizeof d->qos_token - 1] = 0;
-    }
     char key[64]=""; make_key(key);
     int rc=ws_connect(&d->ws, GW_HOST, GW_PORT, GW_PATH, key);
     if(rc){ log_msg("ws connect fail %d",rc); return -1; }
@@ -272,7 +340,7 @@ int discord_connect(discord_t *d, const char *token, const char *qos_token){
         long jitter = hb_s > 0 ? (long)(random_u32() % (uint32_t)hb_s) : 0;
         d->last_heartbeat = orbis_mono_s() + jitter - fire;
     }
-    if(send_identify(d, token, d->qos_token) < 0){
+    if(send_identify(d, token) < 0){
         log_msg("discord: identify send failed");
         ws_close(&d->ws); d->connected=0;
         return -1;
@@ -316,6 +384,14 @@ int discord_connect(discord_t *d, const char *token, const char *qos_token){
             }
             continue;
         }
+        if(go==7){
+            log_msg("gateway requested reconnect during auth");
+            ws_close(&d->ws); d->connected=0; return -1;
+        }
+        if(go==9){
+            log_msg("gateway invalid session during auth");
+            ws_close(&d->ws); d->connected=0; return -3;
+        }
         if(go==11){ d->last_ack=orbis_mono_s(); continue; }
         if(go==0 && is_ready(buf, (size_t)nr)){
             gw_seq(d, buf, (size_t)nr);
@@ -348,39 +424,12 @@ int discord_take_rotated_token(discord_t *d, char *out, size_t cap){
     return 1;
 }
 
-int discord_take_qos_token(discord_t *d, char *out, size_t cap){
-    if(!d || !out || cap == 0 || !d->ws.qos_token[0]) return 0;
-    size_t n = strlen(d->ws.qos_token);
-    if(n >= cap) return -1;
-    for(size_t i = 0; i < n; i++){
-        unsigned char c = (unsigned char)d->ws.qos_token[i];
-        if(c <= 0x20 || c > 0x7e){
-            memset(d->ws.qos_token, 0, sizeof d->ws.qos_token);
-            return -1;
-        }
-    }
-    memcpy(out, d->ws.qos_token, n + 1);
-    memset(d->ws.qos_token, 0, sizeof d->ws.qos_token);
-    return 1;
-}
-
 void discord_clear_credentials(discord_t *d){
     if(!d) return;
     memset(d->token, 0, sizeof d->token);
-    memset(d->qos_token, 0, sizeof d->qos_token);
     memset(d->ws.rotated_token, 0, sizeof d->ws.rotated_token);
-    memset(d->ws.qos_token, 0, sizeof d->ws.qos_token);
     memset(d->ws.env.auth_token, 0, sizeof d->ws.env.auth_token);
-    memset(d->ws.env.qos_token, 0, sizeof d->ws.env.qos_token);
     d->ws.env.have_auth_token = 0;
-    d->ws.env.have_qos_token = 0;
-}
-
-int discord_set_presence(discord_t *d, const char *state, const char *name,
-                         const char *application_id, int64_t started_epoch){
-    return discord_set_presence_ex(d, state, name, NULL, NULL, NULL,
-                                    NULL, application_id, NULL, NULL,
-                                    NULL, started_epoch);
 }
 
 static int presence_window_open(const discord_t *d, int64_t now){
@@ -471,6 +520,10 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
         }
         jl_obj_set(act,"type",jl_new_int(atype)); /* 0 Playing */
     }
+    /* Console platform header: Discord renders "Playing on PlayStation"
+     * with the PS icon from this field (same mechanism XeCord uses with
+     * "xbox"). */
+    jl_obj_set(act,"platform",jl_new_string("ps4"));
     /* Second visible line. Never the raw title ID: that renders as noise
      * under the name, and twice when the name itself fell back to the ID.
      * Callers pass a short human phrase (what you are doing); the
@@ -482,11 +535,16 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
      * game name (and twice when the name itself fell back to the ID).
      * title_id is still used for media-type lookup and artwork below. */
     if(started_epoch>0){
-        jl_val_t *ts=jl_new_object();
-        if(!ts){ jl_free(act); return NULL; }
-        if(started_epoch > 0 && started_epoch < 100000000000LL)
-            jl_obj_set(ts,"start",jl_new_int(started_epoch*1000LL)); /* integer ms epoch */
-        jl_obj_set(act,"timestamps",ts);
+        /* Seconds since epoch -> milliseconds; an already-millisecond value
+         * is accepted as-is. Never emit an empty timestamps object. */
+        int64_t start_ms = started_epoch < 100000000000LL ? started_epoch*1000LL
+                         : (started_epoch < 100000000000000LL ? started_epoch : 0);
+        if(start_ms > 0){
+            jl_val_t *ts=jl_new_object();
+            if(!ts){ jl_free(act); return NULL; }
+            jl_obj_set(ts,"start",jl_new_int(start_ms));
+            jl_obj_set(act,"timestamps",ts);
+        }
     }
     if(application_id&&application_id[0])
         jl_obj_set(act,"application_id",jl_new_string(application_id));
@@ -565,7 +623,15 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
                 if(n>0 && (size_t)n<sizeof pack_url) src_url = pack_url;
             }
         }
-        if(src_url && token && token[0] &&
+        if(src_url && strncmp(src_url, "http", 4) != 0 && !strchr(src_url, '"')){
+            /* operator-supplied uploaded asset key: trusted, no POST */
+            jl_val_t *as=jl_new_object();
+            if(as){
+                jl_obj_set(as,"large_image",jl_new_string(src_url));
+                jl_obj_set(as,"large_text",jl_new_string(title_id));
+                jl_obj_set(act,"assets",as);
+            }
+        } else if(src_url && token && token[0] &&
            art_resolve_mp(application_id, token, src_url, mp, sizeof mp)){
             jl_val_t *as=jl_new_object();
             if(as){
@@ -575,16 +641,12 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
                 jl_obj_set(as,"large_text",jl_new_string(title_id));
                 jl_obj_set(act,"assets",as);
             }
-        } else {
-            char key[16];
-            if(asset_key(title_id, key, sizeof key) >= 4){
-                jl_val_t *as=jl_new_object();
-                if(as){
-                    jl_obj_set(as,"large_image",jl_new_string(key));
-                    jl_obj_set(as,"large_text",jl_new_string(title_id));
-                    jl_obj_set(act,"assets",as);
-                }
-            }
+        } else if(src_url){
+            /* external-assets POST failed (bad token/offline/rate limit):
+             * never emit a bare asset key nobody uploaded -- dangling keys
+             * drop the whole activity. Omit the cover; the badge (if any)
+             * below still gets attached. */
+            log_msg("art: no cover for %s (external-assets unresolved)", title_id);
         }
     }
     /* System badge (PC-tool pattern): small corner tile, e.g. the
@@ -616,6 +678,10 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
         }
         if(simg){
             jl_val_t *as = jl_obj_get(act, "assets");
+            if(!as || as->type != JL_OBJECT){
+                as = jl_new_object();
+                if(as) jl_obj_set(act, "assets", as);
+            }
             if(as && as->type == JL_OBJECT){
                 jl_obj_set(as, "small_image", jl_new_string(simg));
                 jl_obj_set(as, "small_text", jl_new_string("PlayStation 4"));

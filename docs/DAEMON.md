@@ -11,18 +11,21 @@ refresh user credentials.
 
 ## Gateway credentials
 
-IDENTIFY uses the configured user token and includes `qos_token` only when a
-server-issued QoS value is available. The daemon captures credential fields
-only from a READY dispatch, promotes them after validation, and saves a rotated
-token and its matching QoS value without overwriting a manual config edit. If
-storage is unavailable, the latest accepted rotation remains in memory for a
-later save attempt. Credential buffers are cleared when the connection ends.
+IDENTIFY uses the configured user token and advertises capabilities `16125`
+(`0x3EFD`): bit 8 (`AUTH_TOKEN_REFRESH`) is deliberately **off** so Discord
+does not issue a replacement token that invalidates the desktop client's
+copy (close 4004). A `_Static_assert` in `discord.h` pins that bit off.
+
+The daemon still captures an `auth_token` if Discord sends one in a READY
+dispatch, promotes it after validation, and saves it atomically without
+overwriting a manual config edit. If storage is unavailable, the latest
+accepted rotation remains in memory for a later save attempt. Credential
+buffers are cleared when the connection ends. There is no `qos_token`.
 
 Reconnects use a fresh IDENTIFY. This implementation does not persist a
 Discord RESUME session. Offline tests cover extraction, IDENTIFY construction,
 and persistence lineage; they do not prove Discord will accept a user token or
-prevent account security challenges. No browser-client fingerprint fields or
-undocumented capability values are inferred from issue reports.
+prevent account security challenges.
 
 ## States
 
@@ -82,12 +85,14 @@ whose artwork is a non-https external URL (the tile just shows "?").
 
 mp: proxy via external-assets → uploaded asset key → icon-pack pattern.
 Dangling keys/URLs are dropped, never sent (they blank the activity).
-Game tile carries a small system badge. 7-day disk cache + memory cache.
+Game tile carries a small system badge. mp: mappings are cached in an
+8-slot in-memory url -> mp: cache for the current boot.
 
 ## Time, sessions, health
 
 SNTP (connected UDP, Nov 2023–Dec 2034 window) drives timer ms. Sessions
 persist atomically with validation; 10-min resume window; playtime ledger.
 Health: dirty-boot marker (marker-first ordering), crash counter, 3-strike
-safe mode, signed all-or-nothing updates with boot rollback.
-Single-instance lock with sysctl liveness + exact-name check.
+safe mode. Updates are check-and-notify only; the setup app installs them.
+Single-instance lock: atomic create plus heartbeat mtime (60 s stale window,
+rewritten from the daemon's 1-second sleep loop and main loop).

@@ -41,7 +41,7 @@ void cfg_defaults(cfg_t *c) {
     strncpy(c->presence_state, "On PS4", sizeof(c->presence_state)-1);
     /* Presence shows three lines: name, details, state (+ timer). The details
      * line says what you are doing; the state line carries the firmware. */
-    strncpy(c->presence_details_game, "Playing on PlayStation 4",
+    strncpy(c->presence_details_game, "Playing %name%",
             sizeof(c->presence_details_game)-1);
     strncpy(c->presence_details_home, "Idling on Home Menu",
             sizeof(c->presence_details_home)-1);
@@ -149,7 +149,6 @@ int cfg_load(const char *path, cfg_t *c) {
         } \
     } while(0)
     STR("token", token);
-    STR("qos_token", qos_token);
     STR("application_id", application_id);
     STR("art_base_url", art_base_url);
     STR("home_art", home_art);
@@ -157,6 +156,7 @@ int cfg_load(const char *path, cfg_t *c) {
     STR("presence_details_game", presence_details_game);
     STR("presence_details_home", presence_details_home);
     STR("presence_settings_text", presence_settings_text);
+    STR("presence_state_game", presence_state_game);
     STR("asset_idle", asset_idle);
     STR("asset_playing", asset_playing);
     STR("large_art", large_art);
@@ -274,7 +274,6 @@ int cfg_save(const char *path, const cfg_t *c) {
     if(!r) { log_msg("cfg_save: allocation failed"); return -1; }
     jl_obj_set(r, "schema_version",  jl_new_number((double)CFG_SCHEMA_VERSION));
     jl_obj_set(r, "token",           jl_new_string(c->token));
-    jl_obj_set(r, "qos_token",       jl_new_string(c->qos_token));
     jl_obj_set(r, "application_id",  jl_new_string(c->application_id));
     jl_obj_set(r, "art_base_url",    jl_new_string(c->art_base_url));
     jl_obj_set(r, "enabled",         jl_new_bool(c->enabled));
@@ -292,6 +291,8 @@ int cfg_save(const char *path, const cfg_t *c) {
     jl_obj_set(r, "presence_details_game", jl_new_string(c->presence_details_game));
     jl_obj_set(r, "presence_details_home", jl_new_string(c->presence_details_home));
     jl_obj_set(r, "presence_settings_text", jl_new_string(c->presence_settings_text));
+    if(c->presence_state_game[0])
+        jl_obj_set(r, "presence_state_game", jl_new_string(c->presence_state_game));
     jl_obj_set(r, "asset_idle", jl_new_string(c->asset_idle));
     jl_obj_set(r, "asset_playing", jl_new_string(c->asset_playing));
     jl_obj_set(r, "large_art", jl_new_string(c->large_art));

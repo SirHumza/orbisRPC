@@ -74,7 +74,7 @@ static void squeeze(char *dst, size_t cap, const char *src, size_t len){
             /* &amp; &quot; &#39; &nbsp; &amp; — enough for a heading */
             if(i + 4 < len && !strncmp(src + i, "&amp;", 5)){ dst[o++] = '&'; i += 4; continue; }
             if(i + 5 < len && !strncmp(src + i, "&quot;", 6)){ dst[o++] = '"'; i += 5; continue; }
-            if(i + 4 < len && !strncmp(src + i, "&nbsp;", 6)){ dst[o++] = ' '; i += 5; continue; }
+            if(i + 6 <= len && !strncmp(src + i, "&nbsp;", 6)){ dst[o++] = ' '; i += 5; continue; }
             if(i + 4 < len && !strncmp(src + i, "&#39;", 5)){ dst[o++] = '\''; i += 4; continue; }
         }
         /* headings are single-line; collapse any whitespace run */
@@ -198,10 +198,11 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
     }
     raw[total] = 0;
 
-    int status = 0, blen = 0;
+    int status = 0;
+    size_t blen = 0;
     char loc[256];
     char *body = upd_parse_response(raw, total, PKGZONE_MAX_HTML, &status,
-                                    (size_t *)&blen, loc, sizeof loc);
+                                    &blen, loc, sizeof loc);
     if(!body){ log_msg("pkgzone: unparseable HTTP response (%zu bytes)", total); goto done; }
     if(status != 200){
         log_msg("pkgzone: status %d", status);
@@ -209,7 +210,7 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
         rc = -1;
         goto done;
     }
-    if(pkgzone_parse(body, (size_t)blen, title_id, name, name_cap,
+    if(pkgzone_parse(body, blen, title_id, name, name_cap,
                      url, url_cap) == 0){
         log_msg("pkgzone: %s -> %s", title_id, name);
         rc = 0;
@@ -220,7 +221,6 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
 
 done:
     tls_free(t);
-    close(fd);
     return rc;
 }
 #else

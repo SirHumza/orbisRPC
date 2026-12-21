@@ -19,10 +19,10 @@
  *     much will ever be pulled so a huge or hostile file cannot stall a poll.
  *
  * Cost note: because there is no prefix gate, every title nothing else can
- * resolve re-downloads the file on each re-resolve cycle. Misses are not
- * cached on purpose (a network miss must not poison games_cache.json), so the
- * only damper is resolve_reuse()'s 300s grace window. Accepted for now; if
- * this shows up as traffic, a disk cache is the fix.
+ * resolve would fetch the file. The body is cached on disk for a day
+ * (custom_cache.json) and scanned locally; only an expired cache triggers a
+ * network refresh. A miss is never written to games_cache.json, so a bad
+ * fetch cannot pin a raw title id.
  */
 #include "custom.h"
 #include "jsonstr.h"
@@ -105,6 +105,51 @@ int custom_extract(const char *p, size_t len, const char *pat,
 }
 
 #ifdef ORBISRPC_SDK_PAYLOAD
+#include <sys/stat.h>
+#include <time.h>
+
+/* The community list is one small file, but the lookup runs for every title
+ * nothing else can name. Fetching it once per miss hammered GitHub (4 MB per
+ * poll worst case). Cache the last good body on disk for a day and scan that
+ * locally; only refresh on a miss with an expired cache. */
+#define CUSTOM_CACHE_PATH "/data/orbisRPC/custom_cache.json"
+#define CUSTOM_CACHE_TTL_S (24 * 3600)
+
+static int custom_scan_file(const char *pat, char *name, size_t name_cap,
+                            char *url, size_t url_cap){
+    struct stat st;
+    if(stat(CUSTOM_CACHE_PATH, &st) != 0 || st.st_size <= 0 ||
+       st.st_size > (off_t)CUSTOM_MAX_BYTES) return 0;
+    time_t now = time(NULL);
+    if(now < st.st_mtime || now - st.st_mtime > CUSTOM_CACHE_TTL_S) return 0;
+    FILE *f = fopen(CUSTOM_CACHE_PATH, "rb");
+    if(!f) return 0;
+    char *buf = (char *)malloc((size_t)st.st_size + 1);
+    if(!buf){ fclose(f); return 0; }
+    size_t rd = fread(buf, 1, (size_t)st.st_size, f);
+    fclose(f);
+    int hit = 0;
+    if(rd == (size_t)st.st_size){
+        buf[rd] = 0;
+        hit = custom_extract(buf, rd, pat, name, name_cap, url, url_cap);
+    }
+    free(buf);
+    return hit;
+}
+
+static void custom_store_file(const char *buf, size_t len){
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s.tmp", CUSTOM_CACHE_PATH);
+    FILE *f = fopen(tmp, "wb");
+    if(!f) return;
+    int ok = (fwrite(buf, 1, len, f) == len);
+    if(fclose(f) != 0) ok = 0;
+    if(ok) rename(tmp, CUSTOM_CACHE_PATH);
+    else remove(tmp);
+}
+
+/* Returns 1 hit, 0 miss (complete body fetched and scanned), -1 transport or
+ * HTTP failure (cached miss stays usable until TTL expiry). */
 static int custom_fetch_scan(const char *pat,
                              char *name, size_t name_cap,
                              char *url, size_t url_cap){
@@ -134,59 +179,45 @@ static int custom_fetch_scan(const char *pat,
         "Accept: application/json\r\nConnection: close\r\n\r\n",
         CUSTOM_PATH, CUSTOM_HOST);
     if(rl <= 0 || rl >= (int)sizeof req || tls_write(t, req, (size_t)rl) < 0){
-        tls_free(t); close(fd); return -1;
+        tls_free(t); return -1;
     }
 
-    static char win[CUSTOM_HDR_MAX + CUSTOM_CHUNK + CUSTOM_TAIL];
-    size_t have = 0;
-    size_t body_at = 0;
-    size_t total = 0;
-    int rc = 0;
-
+    char hdr[CUSTOM_HDR_MAX + 1];
+    size_t have = 0, body_at = 0;
+    int rc = -1;
     while(have < CUSTOM_HDR_MAX){
-        int r = tls_read(t, win + have, sizeof win - have);
+        int r = tls_read(t, hdr + have, sizeof hdr - 1 - have);
         if(r <= 0) break;
         have += (size_t)r;
-        char *e = NULL;
+        hdr[have] = 0;
         for(size_t i = 0; i + 4 <= have; i++){
-            if(!memcmp(win + i, "\r\n\r\n", 4)){ e = win + i; break; }
+            if(!memcmp(hdr + i, "\r\n\r\n", 4)){ body_at = i + 4; break; }
         }
-        if(e){
-            size_t body = (size_t)(e - win) + 4;
-            if(body > CUSTOM_HDR_MAX || have < 12){ rc = -1; goto done; }
-            if(strncmp(win, "HTTP/1.1 200", 12) != 0 &&
-               strncmp(win, "HTTP/2 200", 11) != 0){
-                /* Not an error worth logging per poll: a missing list just
-                 * means the community has not added this title yet. */
-                rc = -1;
-                goto done;
-            }
-            memmove(win, win + body, have - body);
-            have -= body;
-            body_at = body;
-            break;
-        }
+        if(body_at) break;
     }
-    if(!body_at){ rc = -1; goto done; }
+    if(!body_at){ tls_free(t); return -1; }
+    if(strncmp(hdr, "HTTP/1.1 200", 12) != 0 && strncmp(hdr, "HTTP/2 200", 11) != 0){
+        tls_free(t);
+        return -1;
+    }
 
+    char *body = (char *)malloc(CUSTOM_MAX_BYTES + 1);
+    if(!body){ tls_free(t); return -1; }
+    size_t blen = have - body_at;
+    if(blen > CUSTOM_MAX_BYTES) blen = CUSTOM_MAX_BYTES;
+    memcpy(body, hdr + body_at, blen);
+    int complete = 1;
     for(;;){
-        if(custom_extract(win, have, pat, name, name_cap, url, url_cap)){
-            rc = 1;
-            goto done;
-        }
-        if(have > CUSTOM_TAIL)
-            memmove(win, win + have - CUSTOM_TAIL, CUSTOM_TAIL), have = CUSTOM_TAIL;
-        int r = tls_read(t, win + have, sizeof win - have - 1);
-        if(r <= 0) break;                 /* EOF or deadline: a miss, not an error */
-        have += (size_t)r;
-        total += (size_t)r;
-        if(total >= CUSTOM_MAX_BYTES) break;   /* ceiling reached: treat as a miss */
+        if(blen >= CUSTOM_MAX_BYTES){ complete = 0; break; }
+        int r = tls_read(t, body + blen, CUSTOM_MAX_BYTES - blen);
+        if(r <= 0) break;
+        blen += (size_t)r;
     }
-    rc = 0;
-
-done:
     tls_free(t);
-    close(fd);
+    body[blen] = 0;
+    if(complete && blen > 0) custom_store_file(body, blen);
+    rc = custom_extract(body, blen, pat, name, name_cap, url, url_cap) ? 1 : 0;
+    free(body);
     return rc;
 }
 #else /* host test build: no sockets, so the lookup always misses. The pure
@@ -211,6 +242,12 @@ int custom_resolve(const char *title_id, char *name, size_t name_cap,
     int pl = snprintf(pat, sizeof pat, "\"id\":\"%s\"", title_id);
     if(pl <= 0 || pl >= (int)sizeof pat) return -1;
 
+#ifdef ORBISRPC_SDK_PAYLOAD
+    if(custom_scan_file(pat, name, name_cap, url, url_cap) == 1){
+        log_msg("custom: %s -> %s", title_id, name);
+        return 0;
+    }
+#endif
     if(custom_fetch_scan(pat, name, name_cap, url, url_cap) == 1){
         log_msg("custom: %s -> %s", title_id, name);
         return 0;

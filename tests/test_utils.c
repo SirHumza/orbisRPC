@@ -13,7 +13,6 @@
 #include "../orbisrpc/daemon.h"
 #include "../orbisrpc/supervise.h"
 #include "../orbisrpc/detect.h"
-#include "../orbisrpc/procwalk.h"
 #include "../orbisrpc/bigapp.h"
 #include "../orbisrpc/retro.h"
 #include "../orbisrpc/custom.h"
@@ -21,6 +20,9 @@
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/fw.h"
 #include "../orbisrpc/ws.h"
+#include "../orbisrpc/lock.h"
+#include "../orbisrpc/jsonstr.h"
+#include "../orbisrpc/template.h"
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/pkgzone.h"
 #include "../installer/icfg.h"
@@ -81,6 +83,20 @@ static int make_tmpdir(char *out, size_t cap){
 }
 
 static void test_json(void) {
+    /* \u surrogate pair decodes to one 4-byte UTF-8 code point; a lone
+     * surrogate becomes U+FFFD instead of invalid UTF-8 */
+    {
+        char out[32];
+        size_t n = json_unescape("\\uD83D\\uDE00", 12, out, sizeof out);
+        assert(n == 4);
+        assert((unsigned char)out[0] == 0xF0 && (unsigned char)out[1] == 0x9F &&
+               (unsigned char)out[2] == 0x98 && (unsigned char)out[3] == 0x80);
+        n = json_unescape("\\uD83D", 6, out, sizeof out);
+        assert(n == 3);
+        assert((unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBF &&
+               (unsigned char)out[2] == 0xBD);
+    }
+
     const char input[] = "{\"name\":\"A\\u00e9\",\"items\":[true,2,null]}";
     jl_val_t *root = jl_parse(input, sizeof(input) - 1);
     assert(root && root->type == JL_OBJECT);
@@ -442,19 +458,6 @@ static void test_ws_env(void) {
         ws_env_feed(&e, (const unsigned char*)tail, strlen(tail));
         assert(e.have_auth_token);
         assert(!strcmp(e.auth_token, "rotated-secret"));
-        assert(!e.have_qos_token);
-    }
-
-    /* QoS credentials are server-issued and must survive a chunk boundary. */
-    {
-        ws_env_t e;
-        ws_env_init(&e);
-        const char *a = "{\"op\":0,\"t\":\"READY\",\"d\":{\"qos_token\":\"signed-";
-        const char *b = "qos-value\"}}";
-        ws_env_feed(&e, (const unsigned char*)a, strlen(a));
-        ws_env_feed(&e, (const unsigned char*)b, strlen(b));
-        assert(e.have_qos_token);
-        assert(!strcmp(e.qos_token, "signed-qos-value"));
     }
 
     /* Do not capture an auth_token-like string value or an escaped value. */
@@ -902,7 +905,6 @@ static void test_cfg_titles(void) {
     assert(cfg_title(NULL, "CUSA11995", name, sizeof name) != 0);
     /* round-trip: save preserves overrides + home_art */
     strncpy(c.home_art, "pslogo", sizeof c.home_art - 1);
-    strncpy(c.qos_token, "signed-qos-value", sizeof c.qos_token - 1);
     assert(cfg_save(path2, &c) == 0);
     struct stat config_st;
     assert(stat(path2, &config_st) == 0);
@@ -910,7 +912,6 @@ static void test_cfg_titles(void) {
     cfg_t c2;
     assert(cfg_load(path2, &c2) == 0);
     assert(c2.n_titles == 1);
-    assert(!strcmp(c2.qos_token, "signed-qos-value"));
     assert(cfg_title(&c2, "CUSA11995", name, sizeof name) == 0);
     assert(!strcmp(name, "Marvel's Spider-Man"));
     assert(!strcmp(c2.home_art, "pslogo"));
@@ -1038,17 +1039,17 @@ static void test_discord_builder(void) {
     assert(v && v->type == JL_STRING && !strcmp(v->str, "On PS4"));
     v = jl_obj_get(a, "type");
     assert(v && v->type == JL_NUMBER && (int)v->num == 0);
+    v = jl_obj_get(a, "platform");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "ps4"));
     const jl_val_t *ts = jl_obj_get(a, "timestamps");
     assert(ts && ts->type == JL_OBJECT);
     v = jl_obj_get(ts, "start");
     assert(v && v->type == JL_NUMBER && v->inum == 1700000000LL * 1000LL);
+    /* external-assets cannot resolve offline (token ""): the activity must
+     * NOT carry a bare asset key nobody uploaded (dangling keys drop the
+     * whole activity). No badge requested -> no assets block at all. */
     const jl_val_t *as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "large_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "cusa11995"));
-    v = jl_obj_get(as, "large_text");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "CUSA11995"));
-    assert(jl_obj_get(as, "small_image") == NULL); /* no badge requested */
+    assert(as == NULL);
     jl_free(a);
     /* system badge: mp: URL used as-is with platform hover text */
     a = discord_build_activity("On PS4", "Marvel's Spider-Man","Playing on PlayStation 4","ps_logo_blue",NULL,
@@ -1110,14 +1111,10 @@ static void test_discord_rotated_token_take(void){
     strcpy(d.ws.rotated_token, "bad token");
     assert(discord_take_rotated_token(&d, out, sizeof out) == -1);
     assert(d.ws.rotated_token[0] == 0);
-    strcpy(d.ws.qos_token, "signed-qos-value");
-    assert(discord_take_qos_token(&d, out, sizeof out) == 1);
-    assert(!strcmp(out, "signed-qos-value"));
-    assert(d.ws.qos_token[0] == 0);
 }
 
 static void test_discord_identify_builder(void){
-    jl_val_t *p = discord_build_identify("user-token", NULL);
+    jl_val_t *p = discord_build_identify("user-token");
     assert(p);
     const jl_val_t *v = jl_obj_get(p, "op");
     assert(v && v->type == JL_NUMBER && v->inum == 2);
@@ -1126,15 +1123,19 @@ static void test_discord_identify_builder(void){
     v = jl_obj_get(d, "token");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "user-token"));
     assert(jl_obj_get(d, "qos_token") == NULL);
+    v = jl_obj_get(d, "capabilities");
+    assert(v && v->type == JL_NUMBER && v->inum == 16125);
+    assert((v->inum & 256) == 0); /* AUTH_TOKEN_REFRESH must stay off */
+    const jl_val_t *props = jl_obj_get(d, "properties");
+    assert(props && props->type == JL_OBJECT);
+    v = jl_obj_get(props, "client_build_number");
+    assert(v && v->type == JL_NUMBER && v->inum == 474029);
+    v = jl_obj_get(props, "client_launch_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
     jl_free(p);
 
-    p = discord_build_identify("user-token", "signed-qos-value");
-    assert(p);
-    d = jl_obj_get(p, "d");
-    v = jl_obj_get(d, "qos_token");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "signed-qos-value"));
-    jl_free(p);
-    assert(discord_build_identify(NULL, "signed-qos-value") == NULL);
+    assert(discord_build_identify(NULL) == NULL);
+    assert(discord_build_identify("") == NULL);
 }
 
 static void test_discord_heartbeat_builder(void){
@@ -1143,22 +1144,13 @@ static void test_discord_heartbeat_builder(void){
     const jl_val_t *v = jl_obj_get(p, "op");
     assert(v && v->type == JL_NUMBER && v->inum == 1);
     const jl_val_t *d = jl_obj_get(p, "d");
-    assert(d && d->type == JL_OBJECT);
-    v = jl_obj_get(d, "seq");
-    assert(v && v->type == JL_NUMBER && v->inum == 42);
-    const jl_val_t *q = jl_obj_get(d, "qos");
-    assert(q && q->type == JL_OBJECT);
-    v = jl_obj_get(q, "active");
-    assert(v && v->type == JL_BOOL && v->num == 1);
-    v = jl_obj_get(q, "reasons");
-    assert(v && v->type == JL_ARRAY && v->count == 0);
+    assert(d && d->type == JL_NUMBER && d->inum == 42);
     jl_free(p);
 
     p = discord_build_heartbeat(0);
     assert(p);
     d = jl_obj_get(p, "d");
-    v = jl_obj_get(d, "seq");
-    assert(v && v->type == JL_NULL);
+    assert(d && d->type == JL_NULL);
     jl_free(p);
 }
 
@@ -1278,230 +1270,16 @@ static void test_cfg_learn(void) {
     assert(cfg_learn(&c, "CUSA00001", "Full Game") == 0);
 }
 
-/* --- procwalk: process-table record parsing ---------------------------
- * detect.c used to hard-code "eboot.bin" at byte 447 and reject records
- * under 479 bytes. Those are 9.00 numbers; on a firmware that shifts
- * kinfo_proc the scan reported "no game running" forever and the daemon
- * posted nothing. procwalk keeps the self-describing ki_structsize framing
- * but searches for the name instead of trusting an offset, so these tests
- * pin that down: the 9.00 layout must keep working, and shifted layouts
- * must now be found. */
-
-/* Write a synthetic kinfo_proc record: leading ki_structsize, then `comm`
- * (NUL-terminated) at comm_off, zero padding out to recsz. Sizes are native
- * endian ints -- PS4 and the host runner are both little-endian. The comm is
- * only written when it fits entirely inside the record, which is how we build
- * the deliberately-truncated-name case. */
-static size_t put_rec(unsigned char *buf, size_t at, int recsz,
-                      size_t comm_off, const char *comm) {
-    memset(buf + at, 0, (size_t)recsz);
-    memcpy(buf + at, &recsz, sizeof recsz);
-    if (comm && comm_off + strlen(comm) + 1 <= (size_t)recsz)
-        memcpy(buf + at + comm_off, comm, strlen(comm) + 1);
-    return at + (size_t)recsz;
+/* --- lock: heartbeat staleness predicate --- */
+static void test_lock_stale(void) {
+    assert(lock_is_stale(-1) == 1);
+    assert(lock_is_stale(0) == 0);
+    assert(lock_is_stale(LOCK_STALE_S - 1) == 0);
+    assert(lock_is_stale(LOCK_STALE_S) == 1);
+    assert(lock_is_stale(LOCK_STALE_S + 100) == 1);
 }
 
-static void put_i32(unsigned char *p, int v) { memcpy(p, &v, sizeof v); }
-
-static void test_procwalk(void) {
-    unsigned char buf[4096];
-    size_t at;
-
-    /* The 9.00 layout this code was written against. Regression guard. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_first_structsize(buf, at) == 479);
-
-    /* A firmware that grew the record and moved the name. The old 447/479
-     * check missed every one of these and reported "no game running". */
-    at = put_rec(buf, 0, 512, 300, "SystemUI");
-    at = put_rec(buf, at, 736, 611, "eboot.bin");
-    at = put_rec(buf, at, 640, 200, "eapServer");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_first_structsize(buf, at) == 512);
-
-    /* Name shoved right up against the end of the record, terminator in the
-     * very last byte, still found. */
-    at = put_rec(buf, 0, 22, 12, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-
-    /* Two games up -> count 2. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    at = put_rec(buf, at, 479, 447, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 2);
-
-    /* No match at all is 0 (an error), not -1 (unknown). */
-    at = put_rec(buf, 0, 479, 447, "SystemUI");
-    at = put_rec(buf, at, 600, 500, "webShell");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* Empty buffer. */
-    assert(procwalk_count_comm(buf, 0, PROCWALK_EBOOT) == 0);
-    assert(procwalk_has_comm(buf, 0, PROCWALK_EBOOT) == 0);
-    assert(procwalk_first_structsize(buf, 0) == 0);
-
-    /* Broken framing must report "unknown" (-1), never 0. Callers read 0 as
-     * "no game running" and would blank an active presence. */
-    memset(buf, 0, 16);
-    assert(procwalk_count_comm(buf, 16, PROCWALK_EBOOT) == -1);
-    assert(procwalk_has_comm(buf, 16, PROCWALK_EBOOT) == -1);
-    put_i32(buf, 479);
-    put_i32(buf + 479, -8);
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    put_i32(buf + at, -8);
-    assert(procwalk_count_comm(buf, at + 4, PROCWALK_EBOOT) == -1);
-    memset(buf, 0, 16);
-    put_i32(buf, 0);
-    assert(procwalk_count_comm(buf, 16, PROCWALK_EBOOT) == -1);
-
-    /* A final record cut short by the buffer is reported as unknown, never as
-     * the count of the records before it and never read past the end. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    at = put_rec(buf, at, 479, 447, "eboot.bin");
-    size_t second = at - 479;
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 2);
-    assert(procwalk_count_comm(buf, second + 300, PROCWALK_EBOOT) == -1);
-    assert(procwalk_count_comm(buf, second + 4, PROCWALK_EBOOT) == -1);
-
-    /* A name too long for its own record is not a match: it must not alias
-     * into whatever record follows it. */
-    at = put_rec(buf, 0, 16, 12, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* Prefix of the needle is not a match ("eboot" != "eboot.bin"). */
-    at = put_rec(buf, 0, 479, 447, "eboot");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* A record claiming to be larger than the buffer is malformed, not a
-     * clean truncation, so it reports unknown. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    put_i32(buf, 999999);
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == -1);
-    assert(procwalk_first_structsize(buf, at) == 0);
-
-    /* Bad arguments rejected rather than crashed on. */
-    assert(procwalk_count_comm(NULL, 16, PROCWALK_EBOOT) == -1);
-    assert(procwalk_count_comm(buf, 16, NULL) == -1);
-    assert(procwalk_count_comm(buf, 16, "") == -1);
-    assert(procwalk_first_structsize(NULL, 16) == 0);
-}
-
-/* --- procwalk: record lookup + offset-free pid search -----------------
- * lock.c and evict.c used to read the process name at byte 447 and the pid at
- * byte 72 of every kinfo_proc record. Those are 9.00 offsets, so on newer
- * firmware they addressed the wrong bytes and every live payload looked dead:
- * evict deleted the lock while the daemon kept running, and lock.c let a
- * second daemon start alongside the first. procwalk narrows by exact name
- * first, then searches the record for the pid. */
-static void test_procwalk_find_and_pid(void) {
-    unsigned char buf[4096];
-    size_t at, recsz;
-    const unsigned char *rec;
-
-    /* the layout lock.c/evict.c used to assume still works */
-    at = put_rec(buf, 0, 479, 447, "Payload");
-    put_i32(buf + 72, 1234);
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-    assert(rec == buf && recsz == 479);
-    assert(procwalk_record_has_i32(rec, recsz, 1234) == 1);
-    assert(procwalk_record_has_i32(rec, recsz, 9999) == 0);
-
-    /* shifted firmware: record grew, name and pid both moved */
-    at = put_rec(buf, 0, 512, 300, "SystemUI");
-    at = put_rec(buf, at, 736, 611, "Payload");
-    put_i32(buf + 479 + 91, 1234);
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-    assert(rec == buf + 512 && recsz == 736);
-    assert(procwalk_record_has_i32(rec, recsz, 1234) == 1);
-    assert(procwalk_record_has_i32(rec, recsz, 4321) == 0);
-
-    /* prefix names must not match: PayloadHelper is not Payload, and kill()
-     * on the wrong pid is the failure this guards */
-    at = put_rec(buf, 0, 479, 447, "PayloadHelper");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == -2);
-    at = put_rec(buf, 0, 479, 447, "Payload");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-
-    /* nothing matches: -2, distinct from malformed (-1), outputs cleared */
-    at = put_rec(buf, 0, 479, 447, "SystemUI");
-    at = put_rec(buf, at, 600, 500, "eboot.bin");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == -2);
-    assert(rec == NULL && recsz == 0);
-
-    /* malformed table -> -1 */
-    memset(buf, 0, 16);
-    assert(procwalk_find_comm(buf, 16, "Payload", &rec, &recsz) == -1);
-    put_i32(buf, 479);
-    put_i32(buf + 479, -3);
-    assert(procwalk_find_comm(buf, 483, "Payload", &rec, &recsz) == -1);
-
-    /* empty and bad args */
-    assert(procwalk_find_comm(buf, 0, "Payload", &rec, &recsz) == -2);
-    assert(procwalk_find_comm(NULL, 16, "Payload", &rec, &recsz) == -1);
-    assert(procwalk_find_comm(buf, 16, NULL, &rec, &recsz) == -1);
-    assert(procwalk_find_comm(buf, 16, "Payload", NULL, &recsz) == -1);
-
-    /* the int must lie wholly inside the record */
-    at = put_rec(buf, 0, 16, 0, "Payload");
-    put_i32(buf + 12, 77);
-    assert(procwalk_record_has_i32(buf, 16, 77) == 1);
-    at = put_rec(buf, 0, 15, 0, "Payload");
-    put_i32(buf + 12, 77);
-    assert(procwalk_record_has_i32(buf, 15, 77) == 0);
-
-    /* degenerate args */
-    assert(procwalk_record_has_i32(NULL, 100, 1) == 0);
-    assert(procwalk_record_has_i32(buf, 0, 1) == 0);
-    assert(procwalk_record_has_i32(buf, 3, 1) == 0);
-
-    /* Caveat, pinned down: records are zero-padded and a process name ends in
-     * a NUL, so a record routinely contains the int32 0 in its padding. A hit
-     * is corroboration, not proof -- which is why callers reject pid <= 0
-     * first. Recorded so this is a documented decision, not a surprise. */
-    at = put_rec(buf, 0, 64, 0, "Payload");
-    assert(procwalk_record_has_i32(buf, 64, 0) == 1);
-}
-
-/* --- lock fallback: pid search without a "Payload" name ----------------
- * On a tester's 13.52 setup the daemon's process is not literally named
- * "Payload", so lock.c's name-first search missed a live holder and two
- * daemons ran side by side (doubled + torn log lines, dueling gateway
- * sessions). The fallback scans every well-formed record for the pid. */
-static void test_procwalk_any_record_pid(void) {
-    unsigned char buf[4096];
-    size_t at;
-
-    at = put_rec(buf, 0, 479, 447, "SceShellUI");
-    put_i32(buf + 72, 4321);
-    at = put_rec(buf, at, 512, 300, "orbisrpc");
-    put_i32(buf + 479 + 91, 4321);
-    /* no "Payload" record anywhere, yet the pid is found */
-    assert(procwalk_any_record_has_i32(buf, at, 4321) == 1);
-    /* pid absent: clean miss */
-    assert(procwalk_any_record_has_i32(buf, at, 9999) == 0);
-    /* pid <= 0 is never a live process (padding is full of int32 0) */
-    assert(procwalk_any_record_has_i32(buf, at, 0) == 0);
-    assert(procwalk_any_record_has_i32(buf, at, -5) == 0);
-
-    /* malformed table fails closed, never "not live" */
-    memset(buf, 0, 16);
-    assert(procwalk_any_record_has_i32(buf, 16, 4321) == -1);
-
-    /* degenerate args */
-    assert(procwalk_any_record_has_i32(NULL, 100, 4321) == -1);
-}
-
-/* --- bigapp: foreground-app classification ----------------------------
- * The daemon's entire "is a game running" signal. The distinctions that matter
- * are the ones a single boolean would throw away:
- *   -1 no big app          -> a game may genuinely have closed
- *    0 System UI in front  -> a game is probably still running underneath
- *   -1 unreadable          -> hold whatever we had, never clear
- * Getting "system UI" or "unreadable" wrong is how presence disappeared while
- * a game was still open. */
+/* --- bigapp: foreground-app classification ---------------------------- */
 static void test_bigapp(void) {
     char out[16];
 
@@ -1676,6 +1454,18 @@ static void test_gamecache(void) {
         assert(!strcmp(e[0].art, "https://cdn/x.png"));
         assert(!strcmp(e[1].id, "LAPY20009"));
         assert(e[1].art[0] == 0);   /* empty art is allowed */
+    }
+
+    /* --- a timestamp from the future is rejected, not trusted forever --- */
+    {
+        const char *doc =
+            "{\"games\":["
+            "{\"id\":\"CUSA32836\",\"name\":\"Future\",\"at\":1800000000},"
+            "{\"id\":\"LAPY20009\",\"name\":\"Now\",\"at\":1700000000}"
+            "]}";
+        int n = gamecache_parse(doc, strlen(doc), e, 8, now);
+        assert(n == 1);
+        assert(!strcmp(e[0].id, "LAPY20009"));
     }
 
     /* --- malformed rows are skipped, not fatal --- */
@@ -1920,8 +1710,7 @@ static void test_activity_assets(void) {
     assert(v && v->type == JL_STRING && !strcmp(v->str, "Playing on PlayStation 4"));
     as = jl_obj_get(a, "assets");
     assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "large_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "cusa11995"));
+    assert(jl_obj_get(as, "large_image") == NULL); /* never a dangling key */
     v = jl_obj_get(as, "small_image");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "ps_logo_blue"));
     jl_free(a);
@@ -1931,9 +1720,7 @@ static void test_activity_assets(void) {
         "Playing on PlayStation 4", "", "",
         "CUSA11995", "app", NULL, NULL, NULL, 0, "");
     assert(a);
-    as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    assert(jl_obj_get(as, "small_image") == NULL);
+    assert(jl_obj_get(a, "assets") == NULL);
     jl_free(a);
 }
 
@@ -1999,6 +1786,22 @@ static void test_retro(void) {
         assert(url[0] == 0);              /* empty cover is valid, not fatal */
     }
 
+    /* a window holds neighbouring entries: an entry missing "cover" must
+     * not borrow the next entry's URL, and an entry missing "name" must not
+     * borrow the next entry's name */
+    {
+        const char *body =
+            "[{\"id\":\"ABCD12345\",\"name\":\"No Cover\"},"
+             "{\"id\":\"EFGH67890\",\"name\":\"Has Cover\",\"cover\":\"https://x/next.jpg\"}]";
+        char name[RETRO_MAX_NAME], url[RETRO_MAX_URL];
+        assert(retro_extract(body, strlen(body), "\"id\":\"ABCD12345\"",
+                             name, sizeof name, url, sizeof url) == 1);
+        assert(!strcmp(name, "No Cover"));
+        assert(url[0] == 0);
+        assert(retro_extract(body, strlen(body), "\"id\":\"NOPE00000\"",
+                             name, sizeof name, url, sizeof url) == 0);
+    }
+
     /* the 164-char name in ps2.json must survive intact */
     {
         const char *body =
@@ -2045,10 +1848,38 @@ static void test_show_flags(void) {
     assert(is_homebrew_id("AB") == 0);
 }
 
+
+static void test_template_expand(void){
+    template_vars_t v = {
+        "Minecraft", "CUSA00265", "9.00", "1.1", "PlayStation 4"
+    };
+    char out[160];
+    assert(template_expand("Playing %name% (%cusacode%)", &v, out, sizeof out) == 29);
+    assert(!strcmp(out, "Playing Minecraft (CUSA00265)"));
+    assert(template_expand("%firmware% / %version% / %platform%", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "9.00 / 1.1 / PlayStation 4"));
+    assert(template_expand("%titleid% %fwversion%", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "CUSA00265 9.00"));
+    /* unknown placeholders stay literal; expansion is single-pass */
+    v.name = "100%firmware%";
+    assert(template_expand("%name% %bogus% %", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "100%firmware% %bogus% %"));
+    /* truncation is always NUL-terminated */
+    char tiny[6];
+    assert(template_expand("Playing %name%", &v, tiny, sizeof tiny) == 5);
+    assert(!strcmp(tiny, "Playi"));
+    assert(template_expand(NULL, &v, out, sizeof out) == 0 && out[0] == 0);
+    assert(template_expand("%name%", NULL, out, sizeof out) == 0);
+    template_vars_t empty = {0};
+    assert(template_expand("[%name%|%cusacode%]", &empty, out, sizeof out) > 0);
+    assert(!strcmp(out, "[|]"));
+}
+
 int main(void) {
     /* First: pure parsing, no I/O, no fixtures. The pre-existing
      * test_appdb failure aborts the binary, so anything listed after it
      * would never run. */
+    test_template_expand();
     test_activity_assets();
     test_bigapp();
     test_retro();
@@ -2057,9 +1888,6 @@ int main(void) {
     test_pkgzone();
     test_gamecache();
     test_fw_normalize();
-    test_procwalk();
-    test_procwalk_find_and_pid();
-    test_procwalk_any_record_pid();
     test_json();
     test_gateway_op_spoof();
     test_ws_skip_plan();
@@ -2093,6 +1921,7 @@ int main(void) {
     test_session_restore_validation();
     test_supervise_run_returns_body_code();
     test_fault_delay_progression();
+    test_lock_stale();
     puts("utility tests passed");
     return 0;
 }

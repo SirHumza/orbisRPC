@@ -35,3 +35,7 @@ installer/assets/evict.elf
 installer/sce_sys/param.sfo
 tests/test_utils_asan
 graphify-out/
+tests/.objs/
+tests/.objs-asan/
+tests/test_icfg
+tests/test_icfg_asan

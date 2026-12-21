@@ -22,6 +22,7 @@
 #include "version.h"
 #include "jsonlite.h"
 #include "art.h"
+#include "template.h"
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,7 @@ static void daemon_arm_signal(int sig){
 static int sleep_stop(int secs){
     for(int i = 0; i < secs; i++){
         if(s_stop) return 1;
+        lock_heartbeat();
         sleep(1);
     }
     return s_stop;
@@ -110,47 +112,82 @@ static int s_settings_posted = 0;
 /* Same for the web browser. */
 static int s_in_browser = -1;
 static int s_browser_posted = 0;
-/* If a rotated token is accepted in memory but storage is temporarily
- * unavailable, keep it across reconnects. A later manual config edit wins. */
-static auth_rotation_t s_token_rotation;
-static char s_pending_qos[512];
-static char s_pending_qos_owner[512];
+/* A rotated token accepted in memory but not yet saved (retried each tick). */
+static char s_pending_rotated[512];
 
 /* Shown when the gateway closes with 4004 (token rejected). */
 #define TOKEN_REJECTED_MSG "Discord rejected login - check account recovery prompts"
 
-/* "Firmware 13.52" for the Settings presence. Reads through the same helper the
- * rest of the daemon uses, so an unavailable firmware string degrades to
- * "unknown" instead of stalling the post. */
-static void firmware_state_line(char *out, size_t cap){
-    if(!g_cfg.show_firmware){ out[0] = 0; return; }  /* "" omits `state` */
-    char fw[16] = "unknown";
-    fw_version(fw, sizeof fw);
+/* Read the console firmware once per presence build. */
+static void current_fw(char *out, size_t cap){
+    if(!out || cap == 0) return;
+    snprintf(out, cap, "unknown");
+    fw_version(out, cap);
+}
+
+static void expand_presence(char *out, size_t cap, const char *tmpl,
+                            const char *name, const char *title_id,
+                            const char *fw){
+    template_vars_t v = {
+        name ? name : "",
+        title_id ? title_id : "",
+        fw ? fw : "",
+        ORBISRPC_VERSION,
+        "PlayStation 4"
+    };
+    template_expand(tmpl, &v, out, cap);
+}
+
+/* State line for games/Settings/home: custom template if configured,
+ * otherwise "Firmware X.YY" when show_firmware is on. Empty = omit. */
+static void firmware_state_line(char *out, size_t cap,
+                                const char *name, const char *title_id){
+    if(!out || cap == 0) return;
+    out[0] = 0;
+    if(!g_cfg.show_firmware) return;
+    char fw[16];
+    current_fw(fw, sizeof fw);
+    if(g_cfg.presence_state_game[0]){
+        expand_presence(out, cap, g_cfg.presence_state_game, name, title_id, fw);
+        return;
+    }
     snprintf(out, cap, "Firmware %s", fw);
 }
 
-/* The second visible line, per context. Beside the firmware helper so all
- * three lines of a presence are chosen in one place. */
-static const char *details_for_home(void){
-    return g_cfg.presence_details_home[0] ? g_cfg.presence_details_home
-                                           : "Idling on Home Menu";
+/* The second visible line, per context. All operator strings go through
+ * %token% expansion; default output is unchanged. */
+static void details_for_home(char *out, size_t cap){
+    char fw[16];
+    current_fw(fw, sizeof fw);
+    const char *tmpl = g_cfg.presence_details_home[0]
+        ? g_cfg.presence_details_home : "Idling on Home Menu";
+    expand_presence(out, cap, tmpl, "PlayStation 4", "home", fw);
 }
-static const char *details_for_game(const char *title_id){
+static void details_for_game(const char *title_id, const char *name,
+                             char *out, size_t cap){
+    char fw[16];
+    current_fw(fw, sizeof fw);
+    const char *tmpl;
     /* Media apps get their own phrasing: Discord draws a "Watching" context
      * of its own for type 3, so this line says where, not what. */
     if(title_id && title_id[0] && detect_media_type(title_id) == 3)
-        return "Watching on PlayStation 4";
+        tmpl = "Watching on PlayStation 4";
     /* presence_state is legacy ("On PS4"). If the operator has changed it from
      * that default it wins, so an existing customisation is not silently lost
      * now that presence_details_game exists. */
-    if(g_cfg.presence_state[0] && strcmp(g_cfg.presence_state, "On PS4") != 0)
-        return g_cfg.presence_state;
-    return g_cfg.presence_details_game[0] ? g_cfg.presence_details_game
-                                           : "Playing on PlayStation 4";
+    else if(g_cfg.presence_state[0] && strcmp(g_cfg.presence_state, "On PS4") != 0)
+        tmpl = g_cfg.presence_state;
+    else
+        tmpl = g_cfg.presence_details_game[0]
+            ? g_cfg.presence_details_game : "Playing %name%";
+    expand_presence(out, cap, tmpl, name, title_id, fw);
 }
-static const char *details_for_settings(void){
-    return g_cfg.presence_settings_text[0] ? g_cfg.presence_settings_text
-                                            : "In Settings";
+static void details_for_settings(char *out, size_t cap){
+    char fw[16];
+    current_fw(fw, sizeof fw);
+    const char *tmpl = g_cfg.presence_settings_text[0]
+        ? g_cfg.presence_settings_text : "In Settings";
+    expand_presence(out, cap, tmpl, "PlayStation 4", "settings", fw);
 }
 
 /* Effective artwork URLs, most specific first.
@@ -187,113 +224,51 @@ static int have_token(const cfg_t *c){
     return 0;
 }
 
-static void remember_pending_token(const char *next, const char *old){
-    auth_rotation_remember(&s_token_rotation, next, old);
-}
-
-static void remember_pending_qos(const char *qos, const char *owner){
-    strncpy(s_pending_qos, qos, sizeof s_pending_qos - 1);
-    s_pending_qos[sizeof s_pending_qos - 1] = 0;
-    strncpy(s_pending_qos_owner, owner, sizeof s_pending_qos_owner - 1);
-    s_pending_qos_owner[sizeof s_pending_qos_owner - 1] = 0;
-}
-
-static void persist_qos_token(void){
-    char qos[512] = {0};
-    int got = discord_take_qos_token(&s_dc, qos, sizeof qos);
-    if(got == 0) return;
-    if(got < 0){
-        log_msg("WARN: gateway supplied an unusable QoS token; keeping current value");
-        return;
-    }
-    cfg_t disk = g_cfg;
-    int config_lock = cfg_lock(CFG_PATH);
-    if(config_lock < 0 || cfg_load(CFG_PATH, &disk) != 0){
-        remember_pending_qos(qos, s_dc.token);
-        strncpy(g_cfg.qos_token, qos, sizeof g_cfg.qos_token - 1);
-        g_cfg.qos_token[sizeof g_cfg.qos_token - 1] = 0;
-        log_msg("WARN: QoS token held in memory; config could not be read");
-    } else if(!auth_rotation_matches(&s_token_rotation, disk.token, s_dc.token)){
-        log_msg("config token changed during session; ignoring stale QoS token");
-    } else if(strcmp(disk.qos_token, qos) != 0 || strcmp(disk.token, s_dc.token) != 0){
-        /* The disk may still hold the original generation after a failed
-         * rotation save. Persist its replacement together with signed QoS;
-         * never restore the obsolete disk credential into live config. */
-        strncpy(disk.token, s_dc.token, sizeof disk.token - 1);
-        disk.token[sizeof disk.token - 1] = 0;
-        strncpy(disk.qos_token, qos, sizeof disk.qos_token - 1);
-        disk.qos_token[sizeof disk.qos_token - 1] = 0;
-        if(cfg_save(CFG_PATH, &disk) == 0){
-            g_cfg = disk;
-            memset(&s_token_rotation, 0, sizeof s_token_rotation);
-            s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-            log_msg("Discord QoS token saved");
-        } else {
-            remember_pending_qos(qos, s_dc.token);
-            strncpy(g_cfg.qos_token, qos, sizeof g_cfg.qos_token - 1);
-            g_cfg.qos_token[sizeof g_cfg.qos_token - 1] = 0;
-            log_msg("WARN: QoS token active in memory; config save will retry");
-        }
-    }
-    cfg_unlock(config_lock);
-    memset(qos, 0, sizeof qos);
-}
-
 static void persist_rotated_token(void){
     char rotated[512] = {0};
-    int got = discord_take_rotated_token(&s_dc, rotated, sizeof rotated);
-    if(got == 0) return;
-    if(got < 0){
-        log_msg("WARN: gateway supplied an unusable rotated token; keeping current config");
-        return;
+    int retry = s_pending_rotated[0] != 0;
+    if(retry){
+        strncpy(rotated, s_pending_rotated, sizeof rotated - 1);
+    } else {
+        int got = discord_take_rotated_token(&s_dc, rotated, sizeof rotated);
+        if(got == 0) return;
+        if(got < 0){
+            log_msg("WARN: gateway supplied an unusable rotated token; keeping current config");
+            return;
+        }
+        if(strcmp(rotated, s_dc.token) == 0){
+            memset(rotated, 0, sizeof rotated);
+            return;
+        }
     }
-    if(strcmp(rotated, s_dc.token) == 0){
+    cfg_t disk = g_cfg;
+    int lk = cfg_lock(CFG_PATH);
+    int loaded = (lk >= 0 && cfg_load(CFG_PATH, &disk) == 0);
+    if(loaded && !retry && disk.token[0] && strcmp(disk.token, s_dc.token) != 0){
+        /* Manual config edit during the session wins. */
+        log_msg("config token changed during session; keeping manual value");
+        s_pending_rotated[0] = 0;
+        if(lk >= 0) cfg_unlock(lk);
         memset(rotated, 0, sizeof rotated);
         return;
     }
-
-    cfg_t disk = g_cfg;
-    int config_lock = cfg_lock(CFG_PATH);
-    if(config_lock < 0 || cfg_load(CFG_PATH, &disk) != 0){
-        remember_pending_token(rotated, s_dc.token);
+    if(!loaded) disk = g_cfg;
+    strncpy(disk.token, rotated, sizeof disk.token - 1);
+    disk.token[sizeof disk.token - 1] = 0;
+    if(cfg_save(CFG_PATH, &disk) == 0){
+        g_cfg = disk;
+        s_pending_rotated[0] = 0;
+        log_msg("Discord token rotation saved");
+    } else {
+        strncpy(s_pending_rotated, rotated, sizeof s_pending_rotated - 1);
+        s_pending_rotated[sizeof s_pending_rotated - 1] = 0;
         strncpy(g_cfg.token, rotated, sizeof g_cfg.token - 1);
         g_cfg.token[sizeof g_cfg.token - 1] = 0;
-        strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
-        s_dc.token[sizeof s_dc.token - 1] = 0;
-        g_cfg.qos_token[0] = 0;
-        s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-        log_msg("WARN: token rotation held in memory; config could not be read");
-    } else if(!auth_rotation_matches(&s_token_rotation, disk.token, s_dc.token)){
-        /* Do not replace a token the user changed while this connection lived. */
-        log_msg("config token changed during session; keeping manual value");
-    } else {
-        char old[sizeof s_dc.token];
-        strncpy(old, s_dc.token, sizeof old - 1);
-        old[sizeof old - 1] = 0;
-        strncpy(disk.token, rotated, sizeof disk.token - 1);
-        disk.token[sizeof disk.token - 1] = 0;
-        disk.qos_token[0] = 0; /* the signed QoS state is bound to the old token */
-        if(cfg_save(CFG_PATH, &disk) == 0){
-            g_cfg = disk;
-            strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
-            s_dc.token[sizeof s_dc.token - 1] = 0;
-            memset(&s_token_rotation, 0, sizeof s_token_rotation);
-            s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-            log_msg("Discord token rotation saved");
-        } else {
-            remember_pending_token(rotated, old);
-            g_cfg = disk;
-            strncpy(g_cfg.token, rotated, sizeof g_cfg.token - 1);
-            g_cfg.token[sizeof g_cfg.token - 1] = 0;
-            strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
-            s_dc.token[sizeof s_dc.token - 1] = 0;
-            g_cfg.qos_token[0] = 0;
-            s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-            log_msg("WARN: token rotation active in memory; config save will retry");
-            notify_throttled("token-save", "Discord token update could not be saved", 300);
-        }
+        log_msg("WARN: rotated token active in memory; config save failed (will retry)");
     }
-    cfg_unlock(config_lock);
+    strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
+    s_dc.token[sizeof s_dc.token - 1] = 0;
+    if(lk >= 0) cfg_unlock(lk);
     memset(rotated, 0, sizeof rotated);
 }
 
@@ -453,8 +428,6 @@ int daemon_run(void){
                 st == 1 ? "in-settings" : (st == 0 ? "ok" : "unavailable"),
                 g_cfg.debug);
     }
-    /* LAN kill switch: lets a fresh payload be injected without rebooting the
-     * console. Non-fatal if the bind fails. */
     /* Wall-clock correction for Discord timestamps (PSN time sync is
      * typically blocked on jailbroken consoles). Boot sweep is bounded;
      * hourly ticks are single-host attempts (never stall heartbeats).
@@ -472,8 +445,8 @@ int daemon_run(void){
     }
 
     /* Update check once per boot, before first connect. Never fatal. Does not
-     * download or install anything; only notifies when a newer signed
-     * release exists, so the user can run the setup app. */
+     * download or install anything; only notifies when a newer release
+     * exists, so the user can run the setup app. */
     if(g_cfg.auto_update && !safe_mode){
         /* Update CHECK only. Nothing is downloaded or installed here -- the
          * setup app applies updates. A verified newer release just raises a
@@ -528,44 +501,6 @@ int daemon_run(void){
             cfg_t next = g_cfg;
             int config_lock = cfg_lock(CFG_PATH);
             if(config_lock >= 0 && cfg_load(CFG_PATH, &next) == 0){
-                auth_rotation_action_t rotation_action =
-                    auth_rotation_disk_action(&s_token_rotation, next.token);
-                if(rotation_action == AUTH_ROTATION_APPLY){
-                    strncpy(next.token, s_token_rotation.value, sizeof next.token - 1);
-                    next.token[sizeof next.token - 1] = 0;
-                    next.qos_token[0] = 0;
-                    if(cfg_save(CFG_PATH, &next) == 0){
-                        memset(&s_token_rotation, 0, sizeof s_token_rotation);
-                        log_msg("pending Discord token rotation saved");
-                    } else {
-                        log_msg("WARN: pending token rotation still cannot be saved");
-                    }
-                } else if(rotation_action == AUTH_ROTATION_DISCARD){
-                    memset(&s_token_rotation, 0, sizeof s_token_rotation);
-                    log_msg("pending Discord token rotation discarded after config token changed");
-                }
-                if(s_pending_qos[0]){
-                    if(strcmp(next.token, s_pending_qos_owner) == 0){
-                        strncpy(next.qos_token, s_pending_qos, sizeof next.qos_token - 1);
-                        next.qos_token[sizeof next.qos_token - 1] = 0;
-                        if(cfg_save(CFG_PATH, &next) == 0){
-                            s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-                            log_msg("pending Discord QoS token saved");
-                        } else {
-                            log_msg("WARN: pending QoS token still cannot be saved");
-                        }
-                    } else {
-                        s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-                    }
-                }
-                if(strcmp(next.token, g_cfg.token) != 0 && next.qos_token[0]){
-                    next.qos_token[0] = 0;
-                    s_pending_qos[0] = s_pending_qos_owner[0] = 0;
-                    if(cfg_save(CFG_PATH, &next) != 0)
-                        log_msg("WARN: stale QoS token cleared in memory but not on disk");
-                    else
-                        log_msg("cleared QoS token after account token changed");
-                }
                 if(next.debug != g_cfg.debug)
                     log_msg("debug logging %s", next.debug ? "on" : "off");
                 g_cfg = next;
@@ -588,7 +523,7 @@ int daemon_run(void){
             continue;
         }
         if(rejected_token[0]) memset(rejected_token, 0, sizeof rejected_token);
-        int rc = discord_connect(&s_dc, g_cfg.token, g_cfg.qos_token);
+        int rc = discord_connect(&s_dc, g_cfg.token);
         if(rc == -2){
             /* Keep the daemon alive, but do not identify repeatedly with a
              * credential the gateway has explicitly rejected. */
@@ -614,7 +549,6 @@ int daemon_run(void){
             continue;
         }
         persist_rotated_token();
-        persist_qos_token();
         if(!announced_connected || connect_failed_since_ok){
             notify_show("Connected to Discord");
             announced_connected = 1;
@@ -815,10 +749,11 @@ int daemon_run(void){
                                         is_homebrew_id(cur_tid_now);
                     if(in_settings && gate_idle) log_dbg("presence: settings suppressed");
                     else if(in_settings && !s_settings_posted){
-                        char st[64];
-                        firmware_state_line(st, sizeof st);
-                        int pr = discord_set_presence_ex(&s_dc, st,
-                            "PlayStation 4", details_for_settings(),
+                        char st[160], det[160];
+                        firmware_state_line(st, sizeof st, "PlayStation 4", "settings");
+                        details_for_settings(det, sizeof det);
+                        int pr = discord_set_presence_ex(&s_dc, st[0]?st:NULL,
+                            "PlayStation 4", det,
                             g_cfg.asset_idle, NULL,
                             "settings", g_cfg.application_id, NULL,
                             large_art_url(), NULL, 0);
@@ -835,9 +770,9 @@ int daemon_run(void){
                          * no timer and no badge. A game may be running
                          * underneath; it comes back on its own when the
                          * browser closes. */
-                        char st[64];
-                        firmware_state_line(st, sizeof st);
-                        int pr = discord_set_presence_ex(&s_dc, st,
+                        char st[160];
+                        firmware_state_line(st, sizeof st, "PlayStation 4", "browser");
+                        int pr = discord_set_presence_ex(&s_dc, st[0]?st:NULL,
                             "PlayStation 4", "Using Web Browser",
                             NULL, NULL,
                             "browser", g_cfg.application_id, NULL,
@@ -849,6 +784,11 @@ int daemon_run(void){
                         } else {
                             log_msg("browser presence send failed; will retry");
                         }
+                    }
+                    else if(in_settings || in_browser){
+                        /* Settings/browser already posted (or suppressed):
+                         * hold this poll. Falling through to the game branch
+                         * let the 15-min reconcile overwrite "In Settings". */
                     }
 
                 /* Settings or the browser has already spoken for this poll:
@@ -912,10 +852,13 @@ int daemon_run(void){
                     if(need_post){
                         /* name / details / state: what is playing, where it
                          * is, and the firmware. */
-                        char gst[64];
-                        firmware_state_line(gst, sizeof gst);
+                        char gst[160], gdet[160];
+                        firmware_state_line(gst, sizeof gst, s_sess.last,
+                                            s_sess.sess_tid);
                         const char *state = gst[0] ? gst : NULL;
-                        const char *details = details_for_game(s_sess.sess_tid);
+                        details_for_game(s_sess.sess_tid, s_sess.last,
+                                         gdet, sizeof gdet);
+                        const char *details = gdet;
                         const char *tart = detect_last_art();
                         /* Playback queue of one: only clear need_post after
                          * the bytes actually go out. A failed send stays
@@ -954,11 +897,12 @@ int daemon_run(void){
                     /* Home screen support: no game running. Post a timerless
                      * home presence once (instead of bare online), clear it
                      * the moment a game commits. */
-                    char hst[64];
-                    firmware_state_line(hst, sizeof hst);
+                    char hst[160], hdet[160];
+                    firmware_state_line(hst, sizeof hst, "PlayStation 4", "home");
                     const char *state = hst[0] ? hst : NULL;
+                    details_for_home(hdet, sizeof hdet);
                     if(discord_set_presence_ex(&s_dc, state, "PlayStation 4",
-                        details_for_home(),
+                        hdet,
                         g_cfg.asset_idle, NULL, "home",
                         g_cfg.application_id, g_cfg.art_base_url,
                         large_art_url(), NULL, 0) == 0){
@@ -976,15 +920,13 @@ int daemon_run(void){
              * more than a second or two late or the server drops us */
             int tr = discord_tick(&s_dc);
             persist_rotated_token();
-            persist_qos_token();
-            if(tr == -2){
+                if(tr == -2){
                 /* Token rejected mid-session: wait for a credential change. */
                 snprintf(rejected_token, sizeof rejected_token, "%s", g_cfg.token);
                 log_msg("WARN: token rejected (close 4004). Update %s to retry", CFG_PATH);
                 notify_throttled("token4004", TOKEN_REJECTED_MSG, 300);
                 ws_close(&s_dc.ws);
                 pres_set(&s_sess.pres, PS_NONE);
-                if(sleep_stop(reconnect_delay(&conn_fails, base_poll, &jctr))) break;
                 break;
             }
             if(tr == -3){
@@ -1017,12 +959,10 @@ int daemon_run(void){
      * lock so a successor starts immediately, close the log. */
     lock_release();
     memset(g_cfg.token, 0, sizeof g_cfg.token);
-    memset(g_cfg.qos_token, 0, sizeof g_cfg.qos_token);
     memset(rejected_token, 0, sizeof rejected_token);
-    memset(&s_token_rotation, 0, sizeof s_token_rotation);
-    memset(s_pending_qos, 0, sizeof s_pending_qos);
-    memset(s_pending_qos_owner, 0, sizeof s_pending_qos_owner);
+    memset(s_pending_rotated, 0, sizeof s_pending_rotated);
     discord_clear_credentials(&s_dc);
+    health_mark_clean();
     log_close();
     return 0;
 }

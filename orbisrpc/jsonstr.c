@@ -26,12 +26,38 @@ size_t json_unescape(const char *src, size_t len, char *dst, size_t cap){
                 else if(h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
             }
             i += 4;
+            /* UTF-16 surrogate pair: high surrogate followed by \u low
+             * surrogate encodes one supplementary code point (4 bytes). */
+            if(cp >= 0xD800 && cp <= 0xDBFF && i + 6 < len &&
+               src[i + 1] == '\\' && src[i + 2] == 'u'){
+                unsigned lo = 0;
+                int ok = 1;
+                for(int k = 3; k <= 6; k++){
+                    char h = src[i + k];
+                    lo <<= 4;
+                    if(h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+                    else if(h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+                    else if(h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+                    else ok = 0;
+                }
+                if(ok && lo >= 0xDC00 && lo <= 0xDFFF){
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    i += 6;
+                } else cp = 0xFFFD;
+            } else if(cp >= 0xD800 && cp <= 0xDFFF){
+                cp = 0xFFFD; /* lone surrogate: not valid UTF-8 */
+            }
             if(cp < 0x80) dst[o++] = (char)cp;
             else if(cp < 0x800 && o + 2 < cap){
                 dst[o++] = (char)(0xC0 | (cp >> 6));
                 dst[o++] = (char)(0x80 | (cp & 0x3F));
             } else if(cp < 0x10000 && o + 3 < cap){
                 dst[o++] = (char)(0xE0 | (cp >> 12));
+                dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                dst[o++] = (char)(0x80 | (cp & 0x3F));
+            } else if(cp < 0x110000 && o + 4 < cap){
+                dst[o++] = (char)(0xF0 | (cp >> 18));
+                dst[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
                 dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
                 dst[o++] = (char)(0x80 | (cp & 0x3F));
             }

@@ -132,7 +132,8 @@ int tmdb_parse(const char *body, size_t len,
                 char up[256];
                 if(!strncmp(src, "http://", 7)){
                     size_t n = strlen(src + 7);
-                    if(n + 8 <= sizeof up){
+                    /* need 8 ("https://") + n + 1 (NUL) <= sizeof up */
+                    if(n + 9 <= sizeof up){
                         memcpy(up, "https://", 8);
                         memcpy(up + 8, src + 7, n + 1);
                         src = up;

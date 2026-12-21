@@ -19,7 +19,6 @@
 typedef struct {
     int schema_version;
     char token[512];           /* Discord user session token */
-    char qos_token[512];       /* server-signed session QoS token */
     char application_id[64];   /* optional: app id for uploaded asset images */
     char art_base_url[256];    /* optional: icon pack base URL, e.g.
                                 * https://raw.githubusercontent.com/.../icons/
@@ -48,10 +47,14 @@ typedef struct {
     int poll_interval_s;   /* game-check cadence */
     char presence_state[128];  /* legacy: "On PS4". If changed from the default it
                                 * overrides presence_details_game, so existing
-                                * customisations keep working. */
+                                * customisations keep working. Supports %tokens%. */
     char presence_details_game[128];      /* line 2 while a game is posted */
     char presence_details_home[128];      /* line 2 on the home screen */
     char presence_settings_text[128];     /* line 2 while Settings is in front */
+    char presence_state_game[128];        /* optional template for the state line
+                                           * while playing; empty = "Firmware %firmware%".
+                                           * Supports %name%, %cusacode%, %firmware%,
+                                           * %version%, %platform%. */
     char asset_idle[64];    /* large image on home + settings */
     char asset_playing[64]; /* small badge while playing/watching */
     /* Large image (home + settings) and the game badge, as URLs.

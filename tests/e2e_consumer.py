@@ -56,10 +56,11 @@ if leaks:
               "to fail) - " + _msg)
 else:
     check("secrets/no-token-in-installer", True)
-# 3. single-instance lock with recycled-PID guard
+# 3. single-instance lock with heartbeat staleness (no process-table walk)
 lock = src("orbisrpc/lock.c")
 check("runtime/single-lock", "lock_acquire" in src("orbisrpc/daemon.c"))
-check("runtime/lock-name-check", "Payload" in lock)
+check("runtime/lock-heartbeat", "lock_heartbeat" in lock and "lock_heartbeat" in src("orbisrpc/daemon.c") and "LOCK_STALE_S" in src("orbisrpc/lock.h"))
+check("runtime/no-procwalk", not os.path.exists(os.path.join(ROOT, "orbisrpc", "procwalk.c")))
 # 4. session: persistence file, resume window, integer ms, since null
 d = src("orbisrpc/daemon.c")
 check("session/persisted", "session.json" in d)
@@ -90,12 +91,18 @@ check("reconnect/never-exits", "600" in d and "quiet persistence" in d)
 check("metrics/hourly", "HEALTH:" in d)
 check("queue/failed-post-retries", "will retry" in d)
 check("state/explicit", "pres_set" in d and "STATE: presence" in d)
-check("art/disk-cache", "artwork_cache.json" in src("orbisrpc/art.c"))
+check("art/mp-cache", "ART_CACHE_SLOTS" in src("orbisrpc/art.c"))
 check("cfg/schema-save-checked", "cfg_save" in d and "unwritable" in d)
 # 9. signed updates, no unsigned fallback
 upd = src("orbisrpc/updater.c")
 check("update/check-notify-only", "updater_check_notify" in upd)
 check("update/unsigned-refused", "refus" in upd.lower())
+# 9b. presence defaults, templates, token-rotation safety
+check("presence/default-name-template", 'presence_details_game' in src("orbisrpc/cfg.c") and '"Playing %name%"' in src("orbisrpc/cfg.c"))
+check("presence/template-module", os.path.exists(os.path.join(ROOT, "orbisrpc", "template.c")))
+check("presence/platform-header", '"ps4"' in disc)
+check("auth/caps-no-bit8", "16125u" in src("orbisrpc/discord.h") and "AUTH_TOKEN_REFRESH" in src("orbisrpc/discord.h"))
+check("auth/no-qos-token", "qos_token" not in src("orbisrpc/cfg.h") and "qos_token" not in disc and "qos_token" not in src("orbisrpc/daemon.c"))
 # 10. payload linkage gate (daemon-world libs only)
 elf = os.path.join(ROOT, "build-sdk", "orbisrpc_sdk.elf")
 if os.path.exists(elf):

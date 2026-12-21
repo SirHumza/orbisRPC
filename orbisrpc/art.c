@@ -10,6 +10,7 @@
 #include "jsonlite.h"
 #include "log.h"
 #include "updater_http.h"
+#include "b64.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -68,12 +69,34 @@ int art_parse_mp(const char *body, size_t len, const char *url,
 #define ART_DEADLINE_S 12
 #define ART_RESP_MAX (16u*1024u)
 
-static char s_last_url[512] = "";
-static char s_last_mp[512] = "";
+#define ART_CACHE_SLOTS 8
+static char s_cache_url[ART_CACHE_SLOTS][512];
+static char s_cache_mp[ART_CACHE_SLOTS][512];
+static unsigned s_cache_next = 0;
 
 void art_cache_clear(void){
-    s_last_url[0] = 0;
-    s_last_mp[0] = 0;
+    memset(s_cache_url, 0, sizeof s_cache_url);
+    memset(s_cache_mp, 0, sizeof s_cache_mp);
+    s_cache_next = 0;
+}
+
+static const char *art_cache_get(const char *url){
+    for(int i = 0; i < ART_CACHE_SLOTS; i++)
+        if(s_cache_url[i][0] && !strcmp(s_cache_url[i], url)) return s_cache_mp[i];
+    return NULL;
+}
+
+static void art_cache_put(const char *url, const char *mp){
+    /* Update existing slot if present, else round-robin evict. */
+    for(int i = 0; i < ART_CACHE_SLOTS; i++){
+        if(s_cache_url[i][0] && !strcmp(s_cache_url[i], url)){
+            snprintf(s_cache_mp[i], sizeof s_cache_mp[i], "%s", mp);
+            return;
+        }
+    }
+    unsigned slot = s_cache_next++ % ART_CACHE_SLOTS;
+    snprintf(s_cache_url[slot], sizeof s_cache_url[slot], "%s", url);
+    snprintf(s_cache_mp[slot], sizeof s_cache_mp[slot], "%s", mp);
 }
 
 static int art_post(const char *app_id, const char *token, const char *url,
@@ -114,14 +137,54 @@ static int art_post(const char *app_id, const char *token, const char *url,
         return -1;
     }
     char payload[768];
-    int pl = snprintf(payload, sizeof payload, "{\"urls\":[\"%s\"]}", url);
+    /* Escape the URL for JSON (quotes/backslashes are rare but a raw
+     * unescaped body is a 400 and silent no-art). */
+    char esc[640];
+    size_t ei = 0;
+    for(size_t i = 0; url[i] && ei + 2 < sizeof esc; i++){
+        unsigned char c = (unsigned char)url[i];
+        if(c == '"' || c == '\\'){
+            esc[ei++] = '\\'; esc[ei++] = (char)c;
+        } else if(c < 0x20){
+            tls_free(t);
+            return -1;
+        } else esc[ei++] = (char)c;
+    }
+    esc[ei] = 0;
+    int pl = snprintf(payload, sizeof payload, "{\"urls\":[\"%s\"]}", esc);
     if(pl <= 0 || pl >= (int)sizeof payload){ tls_free(t); return -1; }
-    char req[1024];
+    /* Discord's user-token security checks expect the REST call to carry
+     * the same desktop-client fingerprint as IDENTIFY (X-Super-Properties,
+     * Electron UA, browser fetch headers). A bare token-only POST is an
+     * anomaly and can get the session/token flagged. */
+    static const char sp_json[] =
+        "{\"os\":\"Windows\",\"browser\":\"Discord Client\","
+        "\"release_channel\":\"stable\",\"client_version\":\"1.0.9216\","
+        "\"os_version\":\"10.0.26200\",\"os_arch\":\"x64\","
+        "\"app_arch\":\"x64\",\"system_locale\":\"en-US\","
+        "\"has_client_mods\":false,\"client_build_number\":474029,"
+        "\"native_build_number\":72385}";
+    char sp_b64[512];
+    b64_encode((const unsigned char *)sp_json, strlen(sp_json), sp_b64);
+    char req[2048];
     int rl = snprintf(req, sizeof req,
         "POST /api/v10/applications/%s/external-assets HTTP/1.1\r\n"
-        "Host: %s\r\nAuthorization: %s\r\nContent-Type: application/json\r\n"
-        "Content-Length: %d\r\nConnection: close\r\n\r\n",
-        app_id, ART_HOST, token, pl);
+        "Host: %s\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\n"
+        "Authorization: %s\r\nContent-Type: application/json\r\n"
+        "Content-Length: %d\r\nPriority: u=1, i\r\n"
+        "Sec-Ch-Ua: \"Not)A;Brand\";v=\"8\", \"Chromium\";v=\"138\"\r\n"
+        "Sec-Ch-Ua-Mobile: ?0\r\nSec-Ch-Ua-Platform: \"Windows\"\r\n"
+        "Sec-Fetch-Dest: empty\r\nSec-Fetch-Mode: cors\r\n"
+        "Sec-Fetch-Site: same-origin\r\n"
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) discord/1.0.9216 Chrome/138.0.7204.251 Electron/37.6.0 "
+        "Safari/537.36\r\n"
+        "X-Debug-Options: bugReporterEnabled\r\n"
+        "X-Discord-Locale: en-US\r\nX-Discord-Timezone: America/New_York\r\n"
+        "X-Super-Properties: %s\r\n"
+        "Referer: https://discord.com/channels/@me\r\n"
+        "Connection: close\r\n\r\n",
+        app_id, ART_HOST, token, pl, sp_b64);
     if(rl <= 0 || rl >= (int)sizeof req){ tls_free(t); return -1; }
     if(tls_write(t, req, (size_t)rl) < 0){ tls_free(t); return -1; }
     if(tls_write(t, payload, (size_t)pl) < 0){ tls_free(t); return -1; }
@@ -152,7 +215,16 @@ static int art_post(const char *app_id, const char *token, const char *url,
         size_t olen = 0;
         char *body = upd_parse_response(out_body, bl, body_cap,
                                         &st, &olen, NULL, 0);
-        if(!body || st != 200){ free(body); return -1; }
+        if(!body || st != 200){
+            char head[81];
+            size_t hl = bl < sizeof head - 1 ? bl : sizeof head - 1;
+            memcpy(head, out_body, hl);
+            head[hl] = 0;
+            for(size_t i = 0; i < hl; i++)
+                if(head[i] == '\r' || head[i] == '\n') head[i] = ' ';
+            log_msg("art: external-assets HTTP %d (%zuB): %.80s", st, bl, head);
+            free(body); return -1;
+        }
         if(out_len) *out_len = olen;
         memmove(out_body, body, olen + 1);
         free(body);
@@ -171,8 +243,9 @@ int art_resolve_mp(const char *app_id, const char *token, const char *url,
     if(!app_id || !app_id[0] || !token || !token[0] || !url || !url[0] ||
        !out_mp || cap < 8)
         return 0;
-    if(!strcmp(url, s_last_url) && s_last_mp[0]){
-        strncpy(out_mp, s_last_mp, cap - 1);
+    const char *hit = art_cache_get(url);
+    if(hit){
+        strncpy(out_mp, hit, cap - 1);
         out_mp[cap - 1] = 0;
         return 1;
     }
@@ -186,8 +259,7 @@ int art_resolve_mp(const char *app_id, const char *token, const char *url,
         log_msg("art: no mp path for url (resp %zuB: %.120s)", rlen, resp);
         return 0;
     }
-    snprintf(s_last_url, sizeof s_last_url, "%s", url);
-    snprintf(s_last_mp, sizeof s_last_mp, "%s", out_mp);
+    art_cache_put(url, out_mp);
     log_msg("art: resolved mp (%zuB)", strlen(out_mp));
     return 1;
 }

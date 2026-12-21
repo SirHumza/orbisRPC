@@ -100,22 +100,22 @@ static void test_malformed_numbers(void){
     assert(!valid_gateway_json("{\"op\":11,"));
 }
 
-static void test_identify_echoes_qos_only_when_supplied(void){
-    jl_val_t *identify = discord_build_identify("test-token", "signed-qos");
+static void test_identify_shape(void){
+    jl_val_t *identify = discord_build_identify("test-token");
     assert(identify);
     const jl_val_t *data = jl_obj_get(identify, "d");
     assert(data && data->type == JL_OBJECT);
     const jl_val_t *token = jl_obj_get(data, "token");
-    const jl_val_t *qos = jl_obj_get(data, "qos_token");
     assert(token && !strcmp(token->str, "test-token"));
-    assert(qos && !strcmp(qos->str, "signed-qos"));
-    assert(jl_obj_get(data, "capabilities") == NULL);
-    jl_free(identify);
-
-    identify = discord_build_identify("test-token", NULL);
-    assert(identify);
-    data = jl_obj_get(identify, "d");
     assert(jl_obj_get(data, "qos_token") == NULL);
+    const jl_val_t *caps = jl_obj_get(data, "capabilities");
+    assert(caps && caps->type == JL_NUMBER && caps->inum == 16125);
+    assert((caps->inum & 256) == 0); /* AUTH_TOKEN_REFRESH must stay off */
+    const jl_val_t *props = jl_obj_get(data, "properties");
+    assert(props && props->type == JL_OBJECT);
+    const jl_val_t *browser = jl_obj_get(props, "browser");
+    assert(browser && browser->type == JL_STRING &&
+           !strcmp(browser->str, "Discord Client"));
     jl_free(identify);
 }
 
@@ -137,17 +137,14 @@ static void test_credentials_clear_after_session(void){
     discord_t d;
     memset(&d, 0, sizeof d);
     strcpy(d.token, "session-token");
-    strcpy(d.qos_token, "signed-qos");
     strcpy(d.ws.rotated_token, "rotated-token");
-    strcpy(d.ws.qos_token, "next-qos");
     strcpy(d.ws.env.auth_token, "captured-token");
-    strcpy(d.ws.env.qos_token, "captured-qos");
-    d.ws.env.have_auth_token = d.ws.env.have_qos_token = 1;
+    d.ws.env.have_auth_token = 1;
     discord_clear_credentials(&d);
-    assert(!d.token[0] && !d.qos_token[0]);
-    assert(!d.ws.rotated_token[0] && !d.ws.qos_token[0]);
-    assert(!d.ws.env.auth_token[0] && !d.ws.env.qos_token[0]);
-    assert(!d.ws.env.have_auth_token && !d.ws.env.have_qos_token);
+    assert(!d.token[0]);
+    assert(!d.ws.rotated_token[0]);
+    assert(!d.ws.env.auth_token[0]);
+    assert(!d.ws.env.have_auth_token);
 }
 
 static void test_first_heartbeat_ack_window(void){
@@ -180,7 +177,7 @@ static void test_connect_resets_session_state_before_identify(void){
     memcpy(d.pending_presence, "old", 3);
     connect_script = 1;
     auth_step = 0;
-    assert(discord_connect(&d, "test-token", NULL) == 0);
+    assert(discord_connect(&d, "test-token") == 0);
     assert(d.connected && d.seq == 42);
     assert(!d.sent_hb && d.presence_next == 0);
     assert(d.presence_sent_at[0] == 0 && d.pending_presence_len == 0);
@@ -194,7 +191,7 @@ static void test_auth_heartbeat_request_is_answered_before_ready(void){
     auth_step = 0;
     auth_heartbeat_script = 1;
     sent = 0;
-    assert(discord_connect(&d, "test-token", NULL) == 0);
+    assert(discord_connect(&d, "test-token") == 0);
     assert(sent == 2); /* IDENTIFY and the requested heartbeat */
     assert(d.sent_hb && d.last_heartbeat == fake_now);
     auth_heartbeat_script = 0;
@@ -204,16 +201,12 @@ static void test_auth_heartbeat_request_is_answered_before_ready(void){
 
 static void test_connect_rejects_credentials_that_do_not_fit(void){
     discord_t d;
-    char long_token[513], long_qos[513];
+    char long_token[513];
     memset(long_token, 'x', sizeof long_token - 1);
     long_token[sizeof long_token - 1] = 0;
-    memset(long_qos, 'y', sizeof long_qos - 1);
-    long_qos[sizeof long_qos - 1] = 0;
     connect_attempts = 0;
-    assert(discord_connect(&d, long_token, NULL) == -1);
+    assert(discord_connect(&d, long_token) == -1);
     assert(!d.token[0] && connect_attempts == 0);
-    assert(discord_connect(&d, "short", long_qos) == -1);
-    assert(!d.token[0] && !d.qos_token[0] && connect_attempts == 0);
 }
 
 static void test_unrelated_dispatch_does_not_ack_heartbeat(void){
@@ -266,7 +259,7 @@ static void test_out_of_range_hello_heartbeat_interval_uses_default(void){
     connect_script = 1;
     auth_step = 0;
     script_hello = hello;
-    assert(discord_connect(&d, "test-token", NULL) == 0);
+    assert(discord_connect(&d, "test-token") == 0);
     assert(d.hb_interval_ms == 45000);
     script_hello = NULL;
     connect_script = 0;
@@ -474,16 +467,13 @@ static void test_token_fields_require_ready_envelope(void){
     ws_env_init(&env);
     const char *ready = "{\"op\":0,\"t\":\"READY\",\"d\":{"
                         "\"meta\":{\"auth_token\":\"nested-decoy\"},"
-                        "\"auth_token\":\"rotated-A\",\"qos_token\":\"signed-qos\"}}";
+                        "\"auth_token\":\"rotated-A\"}}";
     ws_env_feed(&env, (const unsigned char *)ready, strlen(ready));
     assert(ws_env_take_auth_token(&env, out, 4) == -1); /* retain on short buffer */
     assert(env.have_auth_token);
     assert(ws_env_take_auth_token(&env, out, sizeof out) == 1);
     assert(!strcmp(out, "rotated-A"));
-    memset(out, 0, sizeof out);
-    assert(ws_env_take_qos_token(&env, out, sizeof out) == 1);
-    assert(!strcmp(out, "signed-qos"));
-    assert(ws_env_take_qos_token(&env, out, sizeof out) == 0);
+    assert(ws_env_take_auth_token(&env, out, sizeof out) == 0);
 }
 
 static void test_split_ready_rotation_with_decoys(void){
@@ -491,24 +481,19 @@ static void test_split_ready_rotation_with_decoys(void){
     ws_env_init(&env);
     const char *a = "{\"op\":0,\"t\":\"READY\",\"d\":{\"note\":\"auth_token decoy\",";
     const char *b = "\"auth_token\":\"rotated-";
-    const char *c = "C\",\"qos_token\":\"signed-";
-    const char *d = "qos-C\"}}";
+    const char *c = "C\"}}";
     ws_env_feed(&env, (const unsigned char *)a, strlen(a));
     ws_env_feed(&env, (const unsigned char *)b, strlen(b));
     assert(!env.have_auth_token); /* incomplete value is not promoted */
     ws_env_feed(&env, (const unsigned char *)c, strlen(c));
-    ws_env_feed(&env, (const unsigned char *)d, strlen(d));
     char out[64] = {0};
     assert(ws_env_take_auth_token(&env, out, sizeof out) == 1);
     assert(!strcmp(out, "rotated-C"));
-    memset(out, 0, sizeof out);
-    assert(ws_env_take_qos_token(&env, out, sizeof out) == 1);
-    assert(!strcmp(out, "signed-qos-C"));
 }
 
 int main(void){
     test_malformed_numbers();
-    test_identify_echoes_qos_only_when_supplied();
+    test_identify_shape();
     test_rotation_take_validation();
     test_credentials_clear_after_session();
     test_first_heartbeat_ack_window();

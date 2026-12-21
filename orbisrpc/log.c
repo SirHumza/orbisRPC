@@ -59,6 +59,8 @@ static void ensure_parent_dir(const char *path){
 
 /* Try `want` first, then the fallback list. Returns the open stream or NULL.
  * Does not touch g_log itself so callers can retry later. */
+static char s_open_path[256];
+
 static FILE *open_log(const char *want){
     const char *cand[sizeof LOG_FALLBACKS/sizeof LOG_FALLBACKS[0] + 1];
     size_t n = 0;
@@ -80,6 +82,7 @@ static FILE *open_log(const char *want){
             if(!f) continue;
         }
         setvbuf(f, NULL, _IONBF, 0);
+        snprintf(s_open_path, sizeof s_open_path, "%s", cand[i]);
         return f;
     }
     return NULL;
@@ -97,11 +100,28 @@ void log_init(const char *path) {
     if(g_klog < 0) g_klog = -1;
 }
 
+/* Roll the active log once it passes LOG_CAP so a long-running daemon can
+ * never fill /data. Keeps one previous file (.old) for post-mortems. */
+static void log_rotate_if_needed(FILE *out){
+    static unsigned tick = 0;
+    if(out == stderr || (++tick & 0xffu) != 0) return;
+    long sz = ftell(out);
+    if(sz < LOG_CAP) return;
+    fclose(g_log);
+    g_log = NULL;
+    char old[280];
+    snprintf(old, sizeof old, "%s.old", s_open_path);
+    remove(old);
+    rename(s_open_path, old);
+    g_log = open_log(s_open_path[0] ? s_open_path : NULL);
+}
+
 /* Resolve an output stream. Deliberately does NOT latch stderr into g_log:
  * doing so pinned logging to an unreachable stream permanently, even after the
  * data directory became writable. */
 static FILE *log_out(void){
     if(!g_log && (s_retry++ & 0x1fu) == 0) g_log = open_log(NULL);
+    if(g_log) log_rotate_if_needed(g_log);
     return g_log ? g_log : stderr;
 }
 

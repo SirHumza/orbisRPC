@@ -12,7 +12,6 @@ permissions (`0600`) because the token grants full account access.
 | Key | Default | Meaning |
 |---|---|---|
 | `token` | `"SET_ME"` | Discord user session token (**required**). Full account access — never share it, never commit it. A gateway `4004` means Discord rejected the login; check Discord's account recovery prompts, then enter a fresh token if the account is healthy. |
-| `qos_token` | `""` | Server-issued Gateway session data. Managed automatically, stored with the same owner-only permissions as the config, and cleared when the account token changes. |
 | `application_id` | `"1536977374795538532"` | Only needed for custom uploaded-asset images. |
 | `enabled` | `1` | Master switch. |
 
@@ -24,9 +23,23 @@ what you're doing; state carries the firmware.
 | Key | Default | Meaning |
 |---|---|---|
 | `presence_state` | `"On PS4"` | State line for games and home. |
-| `presence_details_game` | `"Playing on PlayStation 4"` | Details line while a game is open. |
+| `presence_details_game` | `"Playing %name%"` | Details line while a game is open. |
 | `presence_details_home` | `"Idling on Home Menu"` | Details line on home. |
 | `presence_settings_text` | `"In Settings"` | Activity name while Settings is open (replaces the whole presence; the game timer underneath is kept). |
+
+Details, state and settings text accept placeholders, expanded per game:
+
+| Placeholder | Value |
+|---|---|
+| `%name%` | Resolved game or app name (e.g. `Minecraft`) |
+| `%cusacode%` / `%titleid%` | Raw title id (e.g. `CUSA00265`) |
+| `%firmware%` | Firmware version (e.g. `14.02`) |
+| `%fwversion%` / `%version%` | Same as `%firmware%` |
+| `%platform%` | `PlayStation 4` |
+
+Unknown placeholders are left as written. The Discord header
+"Playing on PlayStation" comes from the activity's platform field and does
+not depend on these strings.
 
 ## Visibility flags (all default `true`)
 
@@ -52,7 +65,8 @@ about it, so a game underneath keeps showing. Exception: with
 | `large_art` / `small_art` / `browser_art` | project logos | Fallback artwork (large falls back to `home_art`, small to large). Raw `https` only renders via the `mp:` proxy — a typo here blanks the tile, nothing else. |
 | `asset_idle` / `asset_playing` | empty | Uploaded Discord asset keys. A key needs no network; empty means the URLs above get used. |
 | `home_art` | project logo | Legacy idle-tile fallback (predates `large_art`). |
-| `auto_update` | `1` | Signed self-updates with boot rollback. |
+| `custom_enabled` | `true` | Ask the community `config/custom.json` list for names/covers nothing else resolved. Cached on disk for a day. |
+| `auto_update` | `1` | Once-per-boot update **check**; only raises a notification. The setup app installs updates. |
 | `debug` | `false` | Verbose per-poll logging. |
 
 ## Self-learned state (daemon-written, don't hand-edit)

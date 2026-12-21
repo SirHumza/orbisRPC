@@ -42,7 +42,6 @@ typedef struct {
     ws_env_t env;
     ws_frag_t fragments;
     char rotated_token[512]; /* captured only; never logged */
-    char qos_token[512];     /* server-signed QoS state; never logged */
     int env_active;             /* 1 while an oversized frame is being drained */
     int env_reported;          /* envelope already handed back for this frame */
     int grow_warned;            /* rbuf realloc already logged a failure */
