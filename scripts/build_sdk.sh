@@ -28,7 +28,7 @@ fi
 if [ -n "${PS4_SDK_SRC:-}" ] && [ -f "$PS4_SDK_SRC/crt/patch.c" ]; then
   echo "=== SDK firmware gate ==="
   ok=1
-  for fw in 1350 1352; do
+  for fw in 1350 1352 1400 1402 1404; do
     if grep -q "case 0x${fw}:" "$PS4_SDK_SRC/crt/patch.c"; then
       echo "  ok   crt/patch.c case 0x${fw}"
     else
@@ -37,12 +37,12 @@ if [ -n "${PS4_SDK_SRC:-}" ] && [ -f "$PS4_SDK_SRC/crt/patch.c" ]; then
     fi
   done
   [ "$ok" -eq 1 ] || {
-    echo "FAIL: SDK at $PS4_SDK_SRC cannot boot 13.52; payload would die before main()."
+    echo "FAIL: SDK at $PS4_SDK_SRC lacks required firmware offsets; payload would die before main()."
     exit 1
   }
 else
-  echo "note: PS4_SDK_SRC not set, skipping the 13.52 SDK firmware gate."
-  echo "      If the payload is silent on 13.52, the SDK is the first suspect."
+  echo "note: PS4_SDK_SRC not set, skipping the SDK firmware gate."
+  echo "      If the payload is silent on 13.52 or 14.xx, the SDK is the first suspect."
 fi
 export PS4_PAYLOAD_SDK="$SDK"
 export PATH="$HOME/llvmshim:$PATH"

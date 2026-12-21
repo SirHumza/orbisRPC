@@ -255,7 +255,7 @@ all: payload installer
 
 # Build the daemon payload ELF only. Does not need the OpenOrbis toolchain --
 # only the PS4 SDK that scripts/build_sdk.sh wants (PS4_PAYLOAD_SDK, and
-# PS4_SDK_SRC for the 13.52 firmware gate).
+# PS4_SDK_SRC for the SDK firmware gate).
 payload:
 	./scripts/build_sdk.sh
 	@mkdir -p $(OUTDIR)

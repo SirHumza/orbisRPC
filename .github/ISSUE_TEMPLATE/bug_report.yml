@@ -19,7 +19,7 @@ body:
     id: firmware
     attributes:
       label: PS4 firmware
-      description: e.g. 9.00 through 13.52
+      description: e.g. 9.00 through 14.04
       placeholder: "11.00"
     validations:
       required: true
