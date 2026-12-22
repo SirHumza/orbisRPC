@@ -792,6 +792,35 @@ static void test_health_safe_mode(void) {
     assert(health_boot_note_crash() == 0);
     health_mark_healthy();
 }
+static void test_health_failed_writeback(void) {
+    char dir[64], count[128], stage[128], marker[128];
+    assert(make_tmpdir(dir, sizeof dir) == 0);
+    health_set_base(dir);
+    snprintf(count, sizeof count, "%s/crash.count", dir);
+    snprintf(stage, sizeof stage, "%s/crash.count.new", dir);
+    snprintf(marker, sizeof marker, "%s/boot.dirty", dir);
+
+    /* A failed marker writeback on a clean boot must not publish the staging file. */
+    health_fail_sync_for_test(1);
+    assert(health_boot_note_crash() == 0);
+    assert(access(marker, F_OK) == -1);
+    health_fail_sync_for_test(0);
+
+    assert(health_boot_note_crash() == 0);
+    assert(health_boot_note_crash() == 0);
+    health_fail_sync_for_test(1);
+    assert(health_boot_note_crash() == 0);
+    health_fail_sync_for_test(0);
+    FILE *f = fopen(count, "rb");
+    int n = 0;
+    assert(f && fscanf(f, "%d", &n) == 1 && n == 1);
+    assert(fclose(f) == 0);
+    assert(access(stage, F_OK) == -1 && access(marker, F_OK) == 0);
+    assert(health_boot_note_crash() == 0); /* retries count=2 */
+    assert(health_boot_note_crash() == 1); /* count=3 -> safe mode */
+    health_mark_clean();
+    assert(rmdir(dir) == 0);
+}
 static void test_base64(void) {
     char out[32];
     assert(b64_encode((const unsigned char *)"", 0, out) == 0);
@@ -2077,6 +2106,7 @@ int main(void) {
     test_base64();
     test_art_parse();
     test_health_safe_mode();
+    test_health_failed_writeback();
     test_cfg_titles();
     test_cfg_learn();
     test_appdb();
