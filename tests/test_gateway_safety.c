@@ -56,7 +56,48 @@ int ws_send_text(ws_t *w, const char *msg, size_t len){
     return (int)len;
 }
 int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *op, int *fin){
-    (void)w;
+    if(connect_script == 2){
+        /* HELLO, then an early READY envelope while the body drains, then a
+         * heartbeat request and a PING during the drain, then completion. */
+        static const char *hello = "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}";
+        static const char *ready = "{\"op\":0,\"s\":42,\"t\":\"READY\"}";
+        static const char *hb = "{\"op\":1,\"d\":null}";
+        int step = auth_step++;
+        if(step == 0){
+            strcpy(buf, hello);
+            if(op) *op = 1;
+            if(fin) *fin = 1;
+            return (int)strlen(buf);
+        }
+        if(step == 1){
+            strcpy(buf, ready);
+            w->env_active = 1;
+            w->skip_left = 5;
+            if(op) *op = 1;
+            if(fin) *fin = 1;
+            return (int)strlen(buf);
+        }
+        if(step == 2){
+            strcpy(buf, hb);
+            if(op) *op = 1;
+            if(fin) *fin = 1;
+            return (int)strlen(buf);
+        }
+        if(step == 3){
+            memcpy(buf, "hi", 2);
+            if(op) *op = 9;
+            if(fin) *fin = 1;
+            return 2;
+        }
+        if(step == 4){
+            w->env_active = 0;
+            w->skip_left = 0;
+            strcpy(w->rotated_token, "rotated-drain");
+            strcpy(w->rotated_qos, "ZGVyaXZlZA==");
+            return 0;
+        }
+        return -1;
+    }
     if(connect_script){
         static const char *hello = "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}";
         static const char *heartbeat = "{\"op\":1,\"d\":null}";
@@ -451,6 +492,27 @@ static void test_auth_heartbeat_request_is_answered_before_ready(void){
     discord_clear_credentials(&d);
 }
 
+static void test_ready_drain_answers_control_frames_and_completes(void){
+    discord_t d;
+    connect_script = 2;
+    auth_step = 0;
+    sent = 0;
+    pongs = 0;
+    assert(discord_connect(&d, "test-token", NULL, NULL) == 0);
+    assert(sent == 2);   /* IDENTIFY + heartbeat requested during drain */
+    assert(pongs == 1);  /* PING during drain answered */
+    assert(!strcmp(d.ws.rotated_token, "rotated-drain"));
+    assert(!strcmp(d.ws.rotated_qos, "ZGVyaXZlZA=="));
+    assert(d.connected && d.seq == 42);
+    char tok[64], qos[64];
+    assert(discord_take_rotated_token(&d, tok, sizeof tok) == 1);
+    assert(!strcmp(tok, "rotated-drain"));
+    assert(discord_take_rotated_qos(&d, qos, sizeof qos) == 1);
+    assert(!strcmp(qos, "ZGVyaXZlZA=="));
+    connect_script = 0;
+    discord_clear_credentials(&d);
+}
+
 static void test_connect_rejects_credentials_that_do_not_fit(void){
     discord_t d;
     char long_token[513];
@@ -757,6 +819,7 @@ int main(void){
     test_first_heartbeat_ack_window();
     test_connect_resets_session_state_before_identify();
     test_auth_heartbeat_request_is_answered_before_ready();
+    test_ready_drain_answers_control_frames_and_completes();
     test_connect_rejects_credentials_that_do_not_fit();
     test_unrelated_dispatch_does_not_ack_heartbeat();
     test_server_heartbeat_request_is_answered_immediately();

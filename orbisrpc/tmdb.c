@@ -34,7 +34,9 @@
 #define TMDB_DEADLINE_S 10
 #define TMDB_HTTPS_DEADLINE_S 12
 
+#ifndef ORBISRPC_SDK_PAYLOAD
 static int32_t s_pool = -1;
+#endif
 static int s_ready = 0;
 /* Mirror ws.c net_ensure exactly: sysmodule first, static-once guard,
  * 128KB pool (4KB starves the resolver), and deliberately NO NetCtl

@@ -2,8 +2,9 @@
 
 Only `token` is required. Everything else ships with working defaults
 (see `cfg_defaults()` in `orbisrpc/cfg.c`). Junk values are clamped
-(`poll_interval_s` is forced into 5–300); a `SET_ME` token logs a
-reminder and the daemon waits instead of exiting.
+(`poll_interval_s` is forced into 5–300); a missing or `SET_ME` token makes
+the daemon log a reminder and exit (the supervisor leaves the payload stopped
+until relaunched).
 When the daemon or setup app writes the config, it uses owner-only file
 permissions (`0600`) because the token grants full account access.
 

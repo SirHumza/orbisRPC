@@ -623,6 +623,11 @@ int daemon_run(void){
             continue;
         }
         if(rc != 0){
+            /* READY can arrive (and rotate the credential) before a later
+             * drain/heartbeat failure aborts the connect. Persist anything
+             * captured first: clearing it would leave a token Discord has
+             * already replaced, which is exactly the permanent 4004 state. */
+            persist_gateway_credentials();
             discord_clear_credentials(&s_dc);
             int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
             /* Throttled: the backoff already grows, so an unthrottled

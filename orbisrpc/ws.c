@@ -41,7 +41,9 @@
 #endif
 
 static int s_net_ready = 0;
+#ifndef ORBISRPC_SDK_PAYLOAD
 static int s_net_mem = 0;
+#endif
 
 static int net_ensure(void){
     if(s_net_ready) return 0;

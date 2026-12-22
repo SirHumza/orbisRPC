@@ -4,19 +4,37 @@
 > Status column/legend: **FIXED** / **OPEN** / **DROPPED-IN-REMAKE** — to be updated as work lands.
 > Every entry below is **OPEN** unless explicitly marked **FIXED**.
 
-## Status after the `cooked` pass (2026-12-21)
+## Status after the `cooked` pass (updated 2026-12-22)
+
+**Corrected root cause of the 4004 / logout loop.** The earlier "bit 8
+(`AUTH_TOKEN_REFRESH`) causes Discord to kill the desktop token" theory was
+wrong: live tests kept dying with capabilities `16125` too. The user token is
+*mutable*: the official desktop client advertises capabilities `1734653` on
+gateway v9, and when READY carries a replacement `auth_token` it persists and
+uses it (plus the wrapped `qos_token`). Ignoring READY rotation leaves a dead
+token in config -> 4003 -> 4004. See `docs/research/discord-gateway-spec.md`
+(issue #56) and commit `890b21d`.
 
 Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`,
 `ORBISRPC_STRICT_SECRETS=1 python3 tests/e2e_consumer.py`):
 
-- **Token 4004**: IDENTIFY capabilities `16125` (`0x3EFD`, bit 8
-  `AUTH_TOKEN_REFRESH` off) with `_Static_assert`; `qos_token` removed from
-  code; small READY frames now run `ws_env`/`ws_capture_token`; `ws_close`
-  keeps a captured rotation; auth loop handles op7/op9; 4004 parks until the
-  config token changes.
+- **Gateway credentials (890b21d)**: IDENTIFY on gateway v9 with capabilities
+  `1734653`, Appendix E properties (`0.0.421` / build `663810` /
+  `unfocused` / `COLD_START` / persisted `installation_id` /
+  `client_launch_id`), full `client_state`, `presence {status:"online",
+  since:0, activities:[], afk:false}`, `compress:false`. `ws_env` captures
+  depth-2 `auth_token` AND `qos_token` across arbitrary chunk splits;
+  `discord_connect` drains the rest of READY (answering pings/heartbeats)
+  before returning; `daemon.c` persists rotated `auth_token` to config.json
+  (lineage-checked, retried; also persisted when a later connect step fails)
+  and `qos_token` (wrapped QosToken protobuf) + `installation_id` to
+  `gateway.json` (`gwstate.c`), bound to the token hash it was issued for.
+  4004 parks until the configured token changes.
 - **Art/cover**: external-assets POST failures omit the cover instead of
   emitting a dangling asset key; 8-slot `url -> mp:` cache; JSON-escaped
-  URLs; fingerprint headers; HTTP status logged; platform `"ps4"` header.
+  URLs; HTTP status logged; platform `"ps4"` header; REST moved to `/api/v9`
+  with the same desktop fingerprint (X-Super-Properties, Electron UA,
+  `X-Installation-ID`).
 - **Presence**: default details `Playing %name%`; `template.c` expands
   `%name%`, `%cusacode%`, `%titleid%`, `%firmware%`, `%fwversion%`,
   `%version%`, `%platform%` (single pass, unknown literal); settings/browser
@@ -34,25 +52,28 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
   lone surrogates; log rotates at 512 KB keeping `.old`; `supervise` arms the
   jump buffer before installing handlers and stores sigaction state outside
   locals; `fw` packed fallback decodes a 32-bit field; `discord_set_presence`
-  dead wrapper removed; daemon dead sleep branch removed.
+  dead wrapper removed; daemon dead sleep branch removed; clean-exit
+  `health_mark_clean()` called on the normal shutdown path.
 - **Issues**: #37 submissions folded into `config/custom.json` (41 entries);
-  #49 non-trophy app ids included; #55 code fix above; #56 gateway-spec doc
-  remains on `research/discord-gateway-spec`.
+  #49 non-trophy app ids included; #55/#56 gateway credential flow above (#56
+  spec doc still lives on `origin/research/discord-gateway-spec`).
 - **Tests**: tracked ELF binaries removed; `tests/Makefile` / `build_sdk.sh`
-  source lists updated; e2e gates now check heartbeat lock, presence
-  template default, caps bit 8, qos removal.
+  source lists updated; e2e gates updated for caps 1734653 / v9 / rotation
+  persistence / qos echo / installation id / REST v9.
 
-Still open / needs console + fresh token:
+Still open:
 
-- Live verification of #55 (no 4004, REST 200, external-assets POST 200,
-  presence + cover) is **blocked**: the token in `/data/orbisRPC/config.json`
-  returns HTTP 401. New ELF (build Dec 21 2026 20:32:53) is deployed and boots
-  cleanly on the PS4, parks on 4004 as designed.
-- Phase 1/2 aggressive cuts beyond procwalk/qos/dead wrappers (ws_skip,
+- Live verification of #55/#56 (no 4004 after rotation, REST 200,
+  external-assets 200, presence + cover + "Playing on PlayStation") is
+  **blocked**: the token in `/data/orbisRPC/config.json` is dead and the
+  remaining valid session token must not be used without user approval.
+  New ELF (build Dec 22 2026, `890b21d` + follow-ups) is built, not deployed.
+- Phase 1/2 aggressive cuts beyond procwalk/dead wrappers (ws_skip,
   updater transport split, support-module folding, LOC ~8k -> ~4k) are not
   done; see `docs/SIMPLIFY_PLAN.md`.
-- gateway.json still does not update on connect; rate-limit coalescing still
-  returns 0 when queued.
+- Entries below are the original audit register (line numbers pre-remake);
+  several were fixed in `f92c571`/`890b21d` as listed above — trust the
+  status blocks and current code over stale line references.
 
 ## 1. Discord gateway / token / WebSocket
 
@@ -75,7 +96,7 @@ Still open / needs console + fresh token:
 - `orbisrpc/discord.c:252` — IDENTIFY presence sends `"status":"unknown"`, not a Discord status (online/idle/dnd/offline); op3 builders send `"online"`. — **OPEN**
 - `orbisrpc/discord.c:257-258` — `qos_token` injected into IDENTIFY and persisted plaintext in config (`orbisrpc/daemon.c:213`); 76 refs across 9 files. — **OPEN**
 - `orbisrpc/discord.c:364`, `orbisrpc/discord.c:791` — Only close 4004 is fatal; 4001/4003/4005/4010-4014 return -1 so the daemon hot-loops re-IDENTIFY. — **OPEN**
-- **ROOT CAUSE — `orbisrpc/discord.c:218`** — IDENTIFY capabilities `1734653` includes bit 8 `AUTH_TOKEN_REFRESH` (`1<<8`); Discord returns a replacement `auth_token` in READY and invalidates the old token, logging the desktop client out. Beta commit `8368a87` defines `DISCORD_GW_CAPABILITIES 16125u` (bit 8 off) + `static_assert`; issue #55. The current worktree had reintroduced 1734653. — **FIXED** (tokenfix branch)
+- **ROOT CAUSE (CORRECTED 2026-12-22) — `orbisrpc/discord.c`** — the user token is mutable. Official desktop IDENTIFY uses capabilities `1734653` on gateway v9; READY may return a replacement `auth_token` and a `qos_token`, and the client must persist the replacement and echo wrapped QoS. The earlier `16125`/bit-8-off theory was disproven by live tests. Fixed in `890b21d` (caps 1734653, v9, READY drain, rotation persistence, qos wrap/echo). — **FIXED** (host-tested; live verification pending)
 
 ## 2. Presence / art
 
@@ -156,10 +177,10 @@ Still open / needs console + fresh token:
 
 ## Remake priorities
 
-1. **Token capability bit** — drop `AUTH_TOKEN_REFRESH` (capabilities `16125u`, bit 8 off) and lock it with `static_assert`; stops logging out the desktop client.
-2. **READY rotation capture** — capture `auth_token` from READY before any drain/close can zero it; retry the rejected token path.
+1. ~~Token capability bit~~ (superseded: official capabilities `1734653` are correct; the token is mutable and must be refreshed from READY).
+2. **READY rotation capture** — capture `auth_token` and `qos_token` from READY, drain the body, persist before REST (done in `890b21d`).
 3. **Art dangling key + cache** — never emit a dangling `large_image`; fix the one-slot cache (or drop art entirely) and update the test that pins `"cusa11995"`.
-4. **`qos_token` removal** — stop injecting it into IDENTIFY and stop persisting it plaintext in config.
+4. ~~`qos_token` removal~~ (superseded: wrap READY `qos_token` as QosToken and store it in `gateway.json`, never config.json).
 5. **WS layer rewrite** — one parser, one frame/discard state machine, real bounds, no 1005 closes, correct heartbeat `seq` and status values.
 6. **Dead modules removal** — delete `appdb.c`, `sfo.c`, `ws_skip.c`, `procwalk.c` fallback, `discord_set_presence`, dead branches and unreachable blocks.
 7. **Lock / procwalk removal** — single-instance via a race-free lock with no procwalk scan, no inverted failure polarity, no path-only release.

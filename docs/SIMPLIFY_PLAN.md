@@ -25,71 +25,52 @@ Where the complexity lives (and why bugs keep landing there):
 | `health.c` + `supervise.c` + `timesync.c` + `notify.c` | 522 | Four support daemons around one loop. |
 | `qos_token` | 109 references in 12 files | Dead state: empty on console, bound to old token, adds a second credential lineage to every connect/READY/save path. |
 
-### What actually killed the token on 2026-12-21
+### What actually killed the token (corrected 2026-12-22)
 
-Observed with a fresh Vesktop token and XeCord-identical IDENTIFY
-(capabilities 1734653, Electron UA, full properties):
+Earlier attempts assumed the capabilities bitfield (`16125` vs `1734653`,
+bit 8 `AUTH_TOKEN_REFRESH`) was the cause. Live testing disproved that: tokens
+died with `16125` too.
 
-- 18:46:29 UTC — IDENTIFY accepted, READY, gateway alive 12 min, presence
-  confirmed (`Minecraft`, `platform: "ps4"`, `details: "Playing on PlayStation 4"`).
-- 18:51 UTC — same token on REST (`/users/@me`, `external-assets`) -> HTTP 401
-  while the existing WS was still up.
-- 18:58 UTC — restart, same token -> close 4004. Same 4004 from the Mac.
-- No `Discord token rotation saved` was ever logged, although the IDENTIFY now
-  advertises `AUTH_TOKEN_REFRESH` (bit 8 of 1734653).
+Authoritative research (`docs/research/discord-gateway-spec.md`, issue #56)
+shows the user token is **mutable**:
 
-So the fingerprint fix did not prevent invalidation. Three candidate causes,
-in order of likelihood, each testable with one fresh token:
+- The official desktop client IDENTIFYs on gateway `v=9` with capabilities
+  `1734653` and the full Appendix E properties / `client_state` / `presence`.
+- READY may return a replacement `auth_token`; the client must persist it and
+  use it for the next IDENTIFY and REST calls. Our old code ignored it, so the
+  old token stayed in config and died -> `4003` then `4004`.
+- READY also returns `qos_token` (base64 `DerivedQosData`). IDENTIFY must echo
+  it wrapped as `QosToken{client_provided:{is_active}, derived}` and bound to
+  the token it was issued for.
+- A 12 MB READY streams for seconds; the old code returned on the envelope
+  before `auth_token` arrived, then closed and discarded the capture.
 
-1. **Same session token used concurrently from two IPs.** Vesktop (Mac) and
-   orbisRPC (PS4) both hold the token. Vesktop's leveldb still contains the
-   same token; if Vesktop was logged out too, Discord revoked the session.
-   This also explains stef's "auto logs me out after 5 seconds" and matches
-   Discord's cross-IP session revocation behaviour.
-2. **Discord rotated the token in READY and orbisRPC missed it.** The
-   streaming scraper only accepts `auth_token` at JSON depth 2 and only when
-   the envelope already knows `t == "READY"`. A rotated token at depth 1, or a
-   capture/persist bug, leaves the old token in `config.json` and dead on the
-   next connect.
-3. **Discord anti-abuse flag on the unofficial client.** If a single clean
-   session (Vesktop closed) still dies after reconnect, this is it and no
-   fingerprint tuning fixes it.
+This is implemented in `890b21d` (drain READY, capture/persist rotation and
+QoS, gateway v9, official IDENTIFY). Live token survival on a console IP is
+still the remaining gate.
 
-## Phase 0 — Token truth (blocking, before any refactor)
+## Phase 0 — Token truth (done in `890b21d`)
 
-1. Instrument, never guess:
-   - Log READY shape without secrets: which of `d`'s top-level keys exist,
-     whether `auth_token`/`qos_token` appeared at depth 1 or 2, captured token
-     length + sha256 prefix, and whether `persist_rotated_token` wrote it.
-   - Log the exact IDENTIFY JSON with the token redacted (one line).
-   - Log every REST call's HTTP status (art.c already does; extend to
-     TMDB/notify).
-   - Make `gateway.json` actually update on connect (it still shows Dec 19
-     state after a successful connect).
-2. Controlled experiments with one fresh token supplied locally (never chat):
-   - **Exp A** — Vesktop/desktop Discord fully closed, PS4 connects, then
-     daemon restart after 2 min. Token survives re-IDENTIFY => concurrent
-     session/IP was the killer. Fix: dedicated PS4 session token (not the
-     live desktop token) and document "close desktop client"; or capture a
-     rotated token on first READY and use it from then on.
-   - **Exp B** — if READY contains `auth_token`, confirm it is persisted to
-     `config.json` (hash changes, log line appears) and used on reconnect.
-     Fix `ws_env` depth handling + chunk splitting; pin with a real redacted
-     READY fixture at every byte boundary.
-   - **Exp C** — clean single session still gets 4004 after rotation is
-     handled => user-token gateway on PS4 is not survivable. Stop tuning
-     fingerprints. Switch to a supported path: Discord's official PSN
-     integration for the native "Playing on PlayStation" header, or a PC
-     companion. Remove the token from config entirely.
+Implemented:
+- Gateway v9, capabilities `1734653`, Appendix E properties with persisted
+  `installation_id` and per-launch `client_launch_id`, full `client_state`.
+- Streamed capture of depth-2 `auth_token` + `qos_token` in `ws_env.c` /
+  `ws.c`; READY drain (with ping/heartbeat replies) before returning.
+- `gwstate.c`: `/data/orbisRPC/gateway.json` holds `installation_id`,
+  `qos_token` and the FNV-1a `token_hash` it is bound to (atomic save);
+  rotation goes to `config.json` lineage-checked and is persisted even when
+  a later connect step fails.
+- REST (`art.c`) on `/api/v9` with the same super-properties/UA and
+  `X-Installation-ID`.
 
-Acceptance gate for Phase 0: a fresh token survives 3 consecutive
-disconnect/reconnect cycles and at least one daemon restart with rotation
-persisted and logged, or the project officially drops user-token auth.
+Remaining:
+- Live acceptance gate: a fresh token survives 3 reconnect cycles and a
+  daemon restart, or we drop user-token auth in favour of a supported path.
 
 ## Phase 1 — Delete (target -2,500 LOC, no feature loss)
 
-1. **Remove `qos_token` everywhere** — cfg, discord, ws_env, ws, daemon,
-   tests. 109 references, ~250 LOC, one whole credential lineage gone.
+1. ~~Remove `qos_token` everywhere~~ — **superseded**: `qos_token` now lives
+   only in `gateway.json` (never config.json) and is small (gwstate.c).
 2. **Remove `procwalk.c/.h`** (111 + 82) — lock liveness becomes PID +
    heartbeat mtime (`touch` each tick, stale after 60 s). No firmware-specific
    process walk.

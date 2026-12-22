@@ -518,6 +518,36 @@ int discord_connect(discord_t *d, const char *token,
                     ws_close(&d->ws); d->connected=0;
                     return code == 4004 ? -2 : -1;
                 }
+                if(dr > 0 && dop == 9){
+                    /* PING during the drain still needs an immediate PONG. */
+                    if(ws_pong(&d->ws, (const unsigned char *)buf,
+                               (size_t)dr) < 0){
+                        log_msg("websocket PONG send failed during READY drain");
+                        ws_close(&d->ws); d->connected=0;
+                        return -1;
+                    }
+                    continue;
+                }
+                if(dr > 0 && dop == 1 && valid_gateway_json(buf)){
+                    int go = gw_op(buf, (size_t)dr);
+                    if(go == 1){
+                        if(heartbeat_send(d, orbis_mono_s()) < 0){
+                            log_msg("requested heartbeat failed during READY drain");
+                            ws_close(&d->ws); d->connected=0;
+                            return -1;
+                        }
+                    } else if(go == 7){
+                        log_msg("gateway requested reconnect during READY drain");
+                        ws_close(&d->ws); d->connected=0;
+                        return -1;
+                    } else if(go == 9){
+                        log_msg("gateway invalid session during READY drain");
+                        ws_close(&d->ws); d->connected=0;
+                        return -3;
+                    } else if(go == 0){
+                        gw_seq(d, buf, (size_t)dr);
+                    }
+                }
             }
             if(d->ws.rotated_token[0])
                 log_msg("discord: READY carried a rotated auth_token");

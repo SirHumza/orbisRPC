@@ -11,21 +11,30 @@ refresh user credentials.
 
 ## Gateway credentials
 
-IDENTIFY uses the configured user token and advertises capabilities `16125`
-(`0x3EFD`): bit 8 (`AUTH_TOKEN_REFRESH`) is deliberately **off** so Discord
-does not issue a replacement token that invalidates the desktop client's
-copy (close 4004). A `_Static_assert` in `discord.h` pins that bit off.
+IDENTIFY mirrors the official Discord desktop client (gateway v9): the same
+capabilities `1734653` (`0x1A77FD`, including bit 8 `AUTH_TOKEN_REFRESH`),
+the Appendix E `properties` block (`client_version 0.0.421`, build `663810`,
+`client_app_state "unfocused"`, `gateway_connect_reasons "COLD_START"`,
+per-launch `client_launch_id`, persisted `installation_id`), the full
+`client_state` object, `presence {status:"online", since:0, activities:[],
+afk:false}` and `compress:false`.
 
-The daemon still captures an `auth_token` if Discord sends one in a READY
-dispatch, promotes it after validation, and saves it atomically without
-overwriting a manual config edit. If storage is unavailable, the latest
-accepted rotation remains in memory for a later save attempt. Credential
-buffers are cleared when the connection ends. There is no `qos_token`.
+A user token is mutable: when READY carries a replacement `auth_token`, the
+daemon persists it to `config.json` (lineage-checked, so a manual edit during
+the session wins; failed saves retry each tick) and uses it for the next
+connect and REST calls. READY may also carry `qos_token` (base64
+`DerivedQosData`); it is wrapped as the `QosToken` protobuf, stored in
+`/data/orbisRPC/gateway.json` bound to the token hash it was issued for, and
+echoed in the next IDENTIFY only while that token still matches. The same
+file holds the generated `installation_id`. The daemon drains the rest of
+the READY body before any REST call so a rotated credential is never missed.
+Credential buffers are cleared when the connection ends.
 
 Reconnects use a fresh IDENTIFY. This implementation does not persist a
 Discord RESUME session. Offline tests cover extraction, IDENTIFY construction,
-and persistence lineage; they do not prove Discord will accept a user token or
-prevent account security challenges.
+QoS wrapping, and persistence; they do not prove Discord will accept a user
+token on a console IP or prevent account security challenges. Close 4004 parks
+until the configured token changes; it never retries the same rejected token.
 
 ## States
 

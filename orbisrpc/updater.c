@@ -74,7 +74,9 @@ static int upd_host_allowed(const char *host){
 #define SO_NBIO 0x2000   /* same local define as ws.c; absent from SDK headers */
 #endif
 
+#ifndef ORBISRPC_SDK_PAYLOAD
 static int32_t s_upool = -1;
+#endif
 static int upd_net(void){
     static int ready = 0;
     if(ready) return 0;
