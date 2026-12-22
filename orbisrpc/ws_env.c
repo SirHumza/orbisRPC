@@ -8,20 +8,29 @@ void ws_env_init(ws_env_t *e){
     memset(e, 0, sizeof *e);
 }
 
-/* Tiny JSON lexer that runs across chunks. Captures the value of
- * d.auth_token (key at JSON depth 2) inside a READY frame. */
+/* Tiny JSON lexer that runs across chunks. Captures the string values of
+ * d.auth_token and d.qos_token (keys at JSON depth 2) inside a READY frame.
+ * The whole frame is scanned: auth_token may arrive before or after
+ * qos_token, and both can sit far past the 2 KB envelope window. */
 static void scan_token(ws_env_t *e, const unsigned char *p, size_t n){
-    for(size_t i = 0; i < n && !e->have_auth_token; i++){
+    for(size_t i = 0; i < n; i++){
         unsigned char c = p[i];
         if(e->in_string){
             if(e->escaped){ e->escaped = 0; e->string_overflow = 1; continue; }
             if(c == '\\'){ e->escaped = 1; continue; }
             if(c != '"'){
                 if(e->auth_state == 3){
-                    if(e->auth_len + 1 < sizeof e->auth_token)
-                        e->auth_token[e->auth_len++] = (char)c;
-                    else
-                        e->string_overflow = 1;
+                    if(e->cap_field == 1){
+                        if(e->auth_len + 1 < sizeof e->auth_token)
+                            e->auth_token[e->auth_len++] = (char)c;
+                        else
+                            e->string_overflow = 1;
+                    } else if(e->cap_field == 2){
+                        if(e->qos_len + 1 < sizeof e->qos_token)
+                            e->qos_token[e->qos_len++] = (char)c;
+                        else
+                            e->string_overflow = 1;
+                    }
                 } else if(e->string_len + 1 < sizeof e->string){
                     e->string[e->string_len++] = (char)c;
                 } else e->string_overflow = 1;
@@ -29,15 +38,26 @@ static void scan_token(ws_env_t *e, const unsigned char *p, size_t n){
             }
             e->in_string = 0;
             if(e->auth_state == 3){
-                if(!e->string_overflow && e->auth_len){
-                    e->auth_token[e->auth_len] = 0;
-                    e->have_auth_token = 1;
+                if(!e->string_overflow){
+                    if(e->cap_field == 1 && e->auth_len){
+                        e->auth_token[e->auth_len] = 0;
+                        e->have_auth_token = 1;
+                    } else if(e->cap_field == 2 && e->qos_len){
+                        e->qos_token[e->qos_len] = 0;
+                        e->have_qos_token = 1;
+                    }
                 }
                 e->auth_state = 0;
+                e->cap_field = 0;
             } else if(e->string_depth == 2 && !e->string_overflow){
                 if(e->string_len == 10 &&
                    !memcmp(e->string, "auth_token", 10)){
                     e->auth_state = 1;
+                    e->cap_field = 1;
+                } else if(e->string_len == 9 &&
+                          !memcmp(e->string, "qos_token", 9)){
+                    e->auth_state = 1;
+                    e->cap_field = 2;
                 }
             }
             e->string_len = 0;
@@ -49,16 +69,19 @@ static void scan_token(ws_env_t *e, const unsigned char *p, size_t n){
             if(c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
             if(c == ':'){ e->auth_state = 2; continue; }
             e->auth_state = 0;
+            e->cap_field = 0;
         } else if(e->auth_state == 2){
             if(c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
             if(c == '"'){
                 e->in_string = 1;
                 e->auth_state = 3;
-                e->auth_len = 0;
+                if(e->cap_field == 1) e->auth_len = 0;
+                else if(e->cap_field == 2) e->qos_len = 0;
                 e->string_overflow = 0;
                 continue;
             }
             e->auth_state = 0;
+            e->cap_field = 0;
         }
 
         if(c == '"'){
@@ -168,6 +191,17 @@ int ws_env_take_auth_token(ws_env_t *e, char *out, size_t cap){
     memcpy(out, e->auth_token, n + 1);
     memset(e->auth_token, 0, sizeof e->auth_token);
     e->have_auth_token = 0;
+    return 1;
+}
+
+int ws_env_take_qos_token(ws_env_t *e, char *out, size_t cap){
+    if(!e || !out || cap == 0 || !ws_env_is_ready(e) || !e->have_qos_token)
+        return 0;
+    size_t n = strlen(e->qos_token);
+    if(n >= cap) return -1;
+    memcpy(out, e->qos_token, n + 1);
+    memset(e->qos_token, 0, sizeof e->qos_token);
+    e->have_qos_token = 0;
     return 1;
 }
 

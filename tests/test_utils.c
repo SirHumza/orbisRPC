@@ -1124,14 +1124,22 @@ static void test_discord_identify_builder(void){
     assert(v && v->type == JL_STRING && !strcmp(v->str, "user-token"));
     assert(jl_obj_get(d, "qos_token") == NULL);
     v = jl_obj_get(d, "capabilities");
-    assert(v && v->type == JL_NUMBER && v->inum == 16125);
-    assert((v->inum & 256) == 0); /* AUTH_TOKEN_REFRESH must stay off */
+    assert(v && v->type == JL_NUMBER && v->inum == 1734653);
+    assert((v->inum & 256) == 256); /* official desktop capability value */
     const jl_val_t *props = jl_obj_get(d, "properties");
     assert(props && props->type == JL_OBJECT);
+    v = jl_obj_get(props, "client_version");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "0.0.421"));
     v = jl_obj_get(props, "client_build_number");
-    assert(v && v->type == JL_NUMBER && v->inum == 474029);
+    assert(v && v->type == JL_NUMBER && v->inum == 663810);
     v = jl_obj_get(props, "client_launch_id");
     assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    v = jl_obj_get(props, "installation_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    const jl_val_t *cs = jl_obj_get(d, "client_state");
+    assert(cs && cs->type == JL_OBJECT);
+    v = jl_obj_get(cs, "highest_last_message_id");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "0"));
     jl_free(p);
 
     assert(discord_build_identify(NULL) == NULL);

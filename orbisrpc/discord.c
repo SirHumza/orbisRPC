@@ -26,13 +26,7 @@
 
 #define GW_HOST "gateway.discord.gg"
 #define GW_PORT 443
-#define GW_PATH "/?v=10&encoding=json"
-
-/* Keep AUTH_TOKEN_REFRESH off. See discord.h: requesting it lets Discord
- * rotate the user token in READY and invalidate the copy the desktop client
- * still holds, which logs the user out. */
-_Static_assert((DISCORD_GW_CAPABILITIES & DISCORD_GW_CAP_AUTH_TOKEN_REFRESH) == 0,
-               "IDENTIFY must not request AUTH_TOKEN_REFRESH");
+#define GW_PATH "/?v=9&encoding=json"
 
 static void make_key(char *out){
     unsigned char b[16];
@@ -177,9 +171,22 @@ static int close_status_payload(const char *buf, int len, unsigned *code){
                                   code);
 }
 
-/* Session identifiers a real desktop client generates per launch: random
- * UUID v4 strings for client_launch_id and launch_signature. */
-static void make_uuid(char out[37]){
+/* Session identifiers a real desktop client generates: a random UUID v4
+ * per process launch (client_launch_id) and a persisted per-install UUID
+ * (installation_id). */
+static char s_launch_id[37];
+static char s_install_id[64];
+
+const char *discord_launch_id(void){
+    if(!s_launch_id[0]) discord_make_uuid(s_launch_id);
+    return s_launch_id;
+}
+
+const char *discord_installation_id(void){
+    return s_install_id;
+}
+
+void discord_make_uuid(char out[37]){
     unsigned char b[16];
     memset(b, 0, sizeof b);
     int fd = open("/dev/urandom", O_RDONLY);
@@ -211,11 +218,61 @@ static void make_uuid(char out[37]){
     out[p] = 0;
 }
 
-jl_val_t *discord_build_identify(const char *token){
+/* QosToken protobuf wrapping:
+ *   message QosToken { ClientProvidedQosData client_provided = 1;
+ *                      DerivedQosData derived = 2; }
+ *   message ClientProvidedQosData { bool is_active = 1; }
+ * READY.qos_token is base64(DerivedQosData). IDENTIFY carries base64 of the
+ * wrapped QosToken, exactly as the official client builds it. */
+int discord_wrap_qos_token(const char *derived_b64, int active,
+                           char *out, size_t cap){
+    if(!derived_b64 || !derived_b64[0] || !out || cap == 0) return -1;
+    if(strlen(derived_b64) >= WS_ENV_QOS_TOKEN_CAP) return -1;
+    unsigned char raw[WS_ENV_QOS_TOKEN_CAP];
+    int raw_len = b64_decode(derived_b64, raw, sizeof raw);
+    if(raw_len <= 0) return -1;
+    unsigned char wrapped[WS_ENV_QOS_TOKEN_CAP + 16];
+    size_t w = 0;
+    /* field 1, length-delimited: ClientProvidedQosData{is_active} */
+    wrapped[w++] = 0x0a;
+    wrapped[w++] = 0x02;
+    wrapped[w++] = 0x08;
+    wrapped[w++] = active ? 0x01 : 0x00;
+    /* field 2, length-delimited: DerivedQosData bytes verbatim */
+    wrapped[w++] = 0x12;
+    size_t rl = (size_t)raw_len;
+    do {
+        unsigned char b = (unsigned char)(rl & 0x7f);
+        rl >>= 7;
+        if(rl) b |= 0x80;
+        wrapped[w++] = b;
+    } while(rl);
+    if(w + (size_t)raw_len > sizeof wrapped) return -1;
+    memcpy(wrapped + w, raw, (size_t)raw_len);
+    w += (size_t)raw_len;
+    size_t need = 4 * ((w + 2) / 3) + 1;
+    if(need > cap) return -1;
+    b64_encode(wrapped, w, out);
+    return 0;
+}
+
+jl_val_t *discord_build_identify_ex(const char *token,
+                                    const char *qos_token,
+                                    const char *installation_id){
     if(!token || !token[0]) return NULL;
-    char launch_id[37], launch_sig[37];
-    make_uuid(launch_id);
-    make_uuid(launch_sig);
+    char inst_id[64];
+    if(installation_id && installation_id[0] &&
+       strlen(installation_id) < sizeof inst_id){
+        int ok = 1;
+        for(const char *q = installation_id; *q; q++){
+            unsigned char c = (unsigned char)*q;
+            if(c <= 0x20 || c > 0x7e){ ok = 0; break; }
+        }
+        if(ok) strcpy(inst_id, installation_id);
+        else discord_make_uuid(inst_id);
+    } else {
+        discord_make_uuid(inst_id);
+    }
     jl_val_t *root=jl_new_object();
     if(!root) return NULL;
     jl_obj_set(root,"op",jl_new_int(2));
@@ -223,40 +280,44 @@ jl_val_t *discord_build_identify(const char *token){
     if(!dd){ jl_free(root); return NULL; }
     jl_obj_set(dd,"token",jl_new_string(token));
     if(!jl_obj_get(dd,"token")){ jl_free(dd); jl_free(root); return NULL; }
-    /* Mirror a real Discord desktop-client IDENTIFY. A sparse properties
-     * block (os/browser/device only) and a missing capabilities bitfield is
-     * a bot-like anomaly. Capabilities MUST NOT include AUTH_TOKEN_REFRESH
-     * (bit 8): that is what rotates/invalidates the desktop token. */
+    /* Mirror the official Discord desktop-client IDENTIFY (appendix E of
+     * docs/research/discord-gateway-spec.md): same capabilities, properties,
+     * client_state and presence shape. qos_token is emitted only when the
+     * gateway previously issued one for this token. */
     jl_obj_set(dd,"capabilities",jl_new_int((int)DISCORD_GW_CAPABILITIES));
     jl_val_t *pp=jl_new_object();
     if(!pp){ jl_free(dd); jl_free(root); return NULL; }
     jl_obj_set(pp,"os",jl_new_string("Windows"));
     jl_obj_set(pp,"browser",jl_new_string("Discord Client"));
-    jl_obj_set(pp,"release_channel",jl_new_string("stable"));
-    jl_obj_set(pp,"client_version",jl_new_string("1.0.9216"));
-    jl_obj_set(pp,"os_version",jl_new_string("10.0.26200"));
+    jl_obj_set(pp,"device",jl_new_string(""));
+    jl_obj_set(pp,"system_locale",jl_new_string("en-US"));
+    jl_obj_set(pp,"client_version",jl_new_string(DISCORD_CLIENT_VERSION));
+    jl_obj_set(pp,"os_version",jl_new_string("10.0.22631"));
     jl_obj_set(pp,"os_arch",jl_new_string("x64"));
     jl_obj_set(pp,"app_arch",jl_new_string("x64"));
-    jl_obj_set(pp,"system_locale",jl_new_string("en-US"));
     jl_obj_set(pp,"has_client_mods",jl_new_bool(0));
-    jl_obj_set(pp,"client_launch_id",jl_new_string(launch_id));
-    jl_obj_set(pp,"browser_user_agent",
-        jl_new_string("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) discord/1.0.9216 Chrome/138.0.7204.251 "
-                      "Electron/37.6.0 Safari/537.36"));
-    jl_obj_set(pp,"browser_version",jl_new_string("37.6.0"));
-    jl_obj_set(pp,"os_sdk_version",jl_new_string("26200"));
-    jl_obj_set(pp,"client_build_number",jl_new_int(474029));
-    jl_obj_set(pp,"native_build_number",jl_new_int(72385));
+    jl_obj_set(pp,"client_launch_id",jl_new_string(discord_launch_id()));
+    jl_obj_set(pp,"release_channel",jl_new_string("stable"));
+    jl_obj_set(pp,"browser_user_agent",jl_new_string(DISCORD_USER_AGENT));
+    jl_obj_set(pp,"browser_version",jl_new_string(DISCORD_ELECTRON_VERSION));
+    jl_obj_set(pp,"os_sdk_version",jl_new_string("10"));
     jl_obj_set(pp,"client_event_source",jl_new_null());
-    jl_obj_set(pp,"launch_signature",jl_new_string(launch_sig));
-    jl_obj_set(pp,"client_app_state",jl_new_string("focused"));
+    jl_obj_set(pp,"client_build_number",jl_new_int(DISCORD_CLIENT_BUILD));
+    jl_obj_set(pp,"native_build_number",jl_new_int(0));
+    jl_obj_set(pp,"client_app_state",jl_new_string("unfocused"));
     jl_obj_set(pp,"is_fast_connect",jl_new_bool(0));
-    jl_obj_set(pp,"gateway_connect_reasons",jl_new_string("AppSkeleton"));
+    jl_obj_set(pp,"gateway_connect_reasons",jl_new_string("COLD_START"));
+    jl_obj_set(pp,"installation_id",jl_new_string(inst_id));
     jl_obj_set(dd,"properties",pp);
     jl_val_t *cs=jl_new_object();
     if(!cs){ jl_free(dd); jl_free(root); return NULL; }
     jl_obj_set(cs,"guild_versions",jl_new_object());
+    jl_obj_set(cs,"highest_last_message_id",jl_new_string("0"));
+    jl_obj_set(cs,"read_state_version",jl_new_int(0));
+    jl_obj_set(cs,"user_guild_settings_version",jl_new_int(-1));
+    jl_obj_set(cs,"user_settings_version",jl_new_int(-1));
+    jl_obj_set(cs,"private_channels_version",jl_new_int(0));
+    jl_obj_set(cs,"api_code_version",jl_new_int(0));
     jl_obj_set(dd,"client_state",cs);
     jl_obj_set(dd,"compress",jl_new_bool(0));
     jl_val_t *pr=jl_new_object();
@@ -266,8 +327,14 @@ jl_val_t *discord_build_identify(const char *token){
     jl_obj_set(pr,"activities",jl_new_array());
     jl_obj_set(pr,"afk",jl_new_bool(0));
     jl_obj_set(dd,"presence",pr);
+    if(qos_token && qos_token[0])
+        jl_obj_set(dd,"qos_token",jl_new_string(qos_token));
     jl_obj_set(root,"d",dd);
     return root;
+}
+
+jl_val_t *discord_build_identify(const char *token){
+    return discord_build_identify_ex(token, NULL, NULL);
 }
 
 jl_val_t *discord_build_heartbeat(int seq){
@@ -281,7 +348,8 @@ jl_val_t *discord_build_heartbeat(int seq){
 }
 
 static int send_identify(discord_t *d, const char *token){
-    jl_val_t *root=discord_build_identify(token);
+    jl_val_t *root=discord_build_identify_ex(token, d->qos_token,
+                                             d->installation_id);
     if(!root) return -1;
     char *s=jl_stringify(root); jl_free(root);
     if(!s) return -1;
@@ -292,7 +360,8 @@ static int send_identify(discord_t *d, const char *token){
 
 static int heartbeat_send(discord_t *d, int64_t now);
 
-int discord_connect(discord_t *d, const char *token){
+int discord_connect(discord_t *d, const char *token,
+                    const char *qos_derived, const char *installation_id){
     if(!d) return -1;
     memset(d,0,sizeof(*d));
     if(!token || !token[0]) return -1;
@@ -302,6 +371,26 @@ int discord_connect(discord_t *d, const char *token){
     }
     strncpy(d->token, token, sizeof d->token-1);
     d->token[sizeof d->token-1] = 0;
+    if(installation_id && installation_id[0]){
+        if(strlen(installation_id) >= sizeof d->installation_id){
+            log_msg("discord: installation id exceeds capacity");
+            return -1;
+        }
+        strncpy(d->installation_id, installation_id,
+                sizeof d->installation_id - 1);
+        d->installation_id[sizeof d->installation_id - 1] = 0;
+    } else {
+        discord_make_uuid(d->installation_id);
+    }
+    strncpy(s_install_id, d->installation_id, sizeof s_install_id - 1);
+    s_install_id[sizeof s_install_id - 1] = 0;
+    if(qos_derived && qos_derived[0]){
+        if(discord_wrap_qos_token(qos_derived, 1, d->qos_token,
+                                  sizeof d->qos_token) == 0)
+            log_msg("discord: stored QoS token included in identify");
+        else
+            log_msg("WARN: stored QoS token unusable; omitting from identify");
+    }
     char key[64]=""; make_key(key);
     int rc=ws_connect(&d->ws, GW_HOST, GW_PORT, GW_PATH, key);
     if(rc){ log_msg("ws connect fail %d",rc); return -1; }
@@ -395,6 +484,45 @@ int discord_connect(discord_t *d, const char *token){
         if(go==11){ d->last_ack=orbis_mono_s(); continue; }
         if(go==0 && is_ready(buf, (size_t)nr)){
             gw_seq(d, buf, (size_t)nr);
+            /* The envelope is reported as soon as op/s/t are known, while
+             * the rest of the (multi-megabyte) READY body is still draining.
+             * Finish the drain now so READY.auth_token/qos_token are
+             * captured before the daemon persists them and before any REST
+             * call reuses a token the server may already have rotated. */
+            int64_t drain_dl = orbis_mono_s() + 25;
+            while(d->ws.env_active || d->ws.skip_left){
+                int dop = 0, dfin = 0;
+                int dr = ws_recv_frame(&d->ws, buf, sizeof buf, &dop, &dfin);
+                if(dr == -1 || dr == -2){
+                    log_msg("READY drain failed (%d)", dr);
+                    ws_close(&d->ws); d->connected=0;
+                    return -1;
+                }
+                if(dr == 0){
+                    /* 0 means either "no bytes yet" or "drain just finished";
+                     * the loop condition distinguishes the two. */
+                    if(d->ws.env_active || d->ws.skip_left){
+                        if(orbis_mono_s() > drain_dl){
+                            log_msg("no READY drain completion (timeout)");
+                            ws_close(&d->ws); d->connected=0;
+                            return -1;
+                        }
+                        usleep(20000);
+                    }
+                    continue;
+                }
+                if(dr > 0 && dop == 8){
+                    unsigned code = 0;
+                    if(close_status_payload(buf, dr, &code))
+                        log_msg("gateway closed during READY drain: %u", code);
+                    ws_close(&d->ws); d->connected=0;
+                    return code == 4004 ? -2 : -1;
+                }
+            }
+            if(d->ws.rotated_token[0])
+                log_msg("discord: READY carried a rotated auth_token");
+            if(d->ws.rotated_qos[0])
+                log_msg("discord: READY carried a qos_token");
             log_msg("discord: gateway ready");
             /* The "connected" notification is raised by the daemon, which
              * knows whether this was a first connect or a recovery after a
@@ -424,12 +552,34 @@ int discord_take_rotated_token(discord_t *d, char *out, size_t cap){
     return 1;
 }
 
+int discord_take_rotated_qos(discord_t *d, char *out, size_t cap){
+    if(!d || !out || cap == 0 || !d->ws.rotated_qos[0]) return 0;
+    size_t n = strlen(d->ws.rotated_qos);
+    if(n >= cap) return -1;
+    for(size_t i = 0; i < n; i++){
+        unsigned char c = (unsigned char)d->ws.rotated_qos[i];
+        if(!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' ||
+             c == '-' || c == '_')){
+            memset(d->ws.rotated_qos, 0, sizeof d->ws.rotated_qos);
+            return -1;
+        }
+    }
+    memcpy(out, d->ws.rotated_qos, n + 1);
+    memset(d->ws.rotated_qos, 0, sizeof d->ws.rotated_qos);
+    return 1;
+}
+
 void discord_clear_credentials(discord_t *d){
     if(!d) return;
     memset(d->token, 0, sizeof d->token);
+    memset(d->qos_token, 0, sizeof d->qos_token);
     memset(d->ws.rotated_token, 0, sizeof d->ws.rotated_token);
+    memset(d->ws.rotated_qos, 0, sizeof d->ws.rotated_qos);
     memset(d->ws.env.auth_token, 0, sizeof d->ws.env.auth_token);
     d->ws.env.have_auth_token = 0;
+    memset(d->ws.env.qos_token, 0, sizeof d->ws.env.qos_token);
+    d->ws.env.have_qos_token = 0;
 }
 
 static int presence_window_open(const discord_t *d, int64_t now){

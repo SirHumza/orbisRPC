@@ -23,6 +23,7 @@
 #include "jsonlite.h"
 #include "art.h"
 #include "template.h"
+#include "gwstate.h"
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,6 +115,10 @@ static int s_in_browser = -1;
 static int s_browser_posted = 0;
 /* A rotated token accepted in memory but not yet saved (retried each tick). */
 static char s_pending_rotated[512];
+/* Persistent gateway client state (installation id + QoS token). */
+static gw_state_t s_gw;
+static int s_gw_loaded = 0;
+static int s_gw_dirty = 0;
 
 /* Shown when the gateway closes with 4004 (token rejected). */
 #define TOKEN_REJECTED_MSG "Discord rejected login - check account recovery prompts"
@@ -224,52 +229,130 @@ static int have_token(const cfg_t *c){
     return 0;
 }
 
-static void persist_rotated_token(void){
+static void gw_state_init_once(void){
+    if(s_gw_loaded) return;
+    s_gw_loaded = 1;
+    gw_state_defaults(&s_gw);
+    if(gw_state_load(GW_STATE_PATH, &s_gw) != 0)
+        log_msg("gateway state: starting fresh");
+    if(gw_state_ensure_installation(&s_gw)){
+        if(gw_state_save(GW_STATE_PATH, &s_gw) == 0)
+            log_msg("gateway state: installation id created");
+        else
+            log_msg("WARN: gateway state save failed; installation id is session-only");
+    }
+}
+
+/* Persist credentials the gateway handed back in READY:
+ *  - auth_token rotation -> config.json (lineage-checked; manual edits win)
+ *  - qos_token           -> gateway.json, bound to the live token hash
+ * Called right after connect (READY fully drained) and every tick as a retry.
+ * Never logs token values. */
+static void persist_gateway_credentials(void){
     char rotated[512] = {0};
-    int retry = s_pending_rotated[0] != 0;
-    if(retry){
+    int have_rot = 0;
+    int rot_retry = s_pending_rotated[0] != 0;
+    if(rot_retry){
         strncpy(rotated, s_pending_rotated, sizeof rotated - 1);
+        have_rot = 1;
     } else {
         int got = discord_take_rotated_token(&s_dc, rotated, sizeof rotated);
-        if(got == 0) return;
-        if(got < 0){
+        if(got < 0)
             log_msg("WARN: gateway supplied an unusable rotated token; keeping current config");
-            return;
-        }
-        if(strcmp(rotated, s_dc.token) == 0){
-            memset(rotated, 0, sizeof rotated);
-            return;
-        }
+        else if(got == 1 && strcmp(rotated, s_dc.token) != 0)
+            have_rot = 1;
     }
-    cfg_t disk = g_cfg;
-    int lk = cfg_lock(CFG_PATH);
-    int loaded = (lk >= 0 && cfg_load(CFG_PATH, &disk) == 0);
-    if(loaded && !retry && disk.token[0] && strcmp(disk.token, s_dc.token) != 0){
-        /* Manual config edit during the session wins. */
-        log_msg("config token changed during session; keeping manual value");
-        s_pending_rotated[0] = 0;
+
+    char qos[WS_ENV_QOS_TOKEN_CAP] = {0};
+    char qos_owner[512] = {0};
+    int have_qos = 0;
+    int got_qos = discord_take_rotated_qos(&s_dc, qos, sizeof qos);
+    if(got_qos < 0)
+        log_msg("WARN: gateway supplied an unusable QoS token; ignoring");
+    else if(got_qos == 1 && qos[0]){
+        strncpy(qos_owner, have_rot ? rotated : s_dc.token,
+                sizeof qos_owner - 1);
+        have_qos = 1;
+    }
+
+    int manual_override = 0;
+    if(have_rot){
+        cfg_t disk = g_cfg;
+        int lk = cfg_lock(CFG_PATH);
+        int loaded = (lk >= 0 && cfg_load(CFG_PATH, &disk) == 0);
+        if(loaded && !rot_retry && disk.token[0] &&
+           strcmp(disk.token, s_dc.token) != 0){
+            /* Manual config edit during the session wins. */
+            log_msg("config token changed during session; keeping manual value");
+            s_pending_rotated[0] = 0;
+            have_rot = 0;
+            manual_override = 1;
+        } else {
+            if(!loaded) disk = g_cfg;
+            strncpy(disk.token, rotated, sizeof disk.token - 1);
+            disk.token[sizeof disk.token - 1] = 0;
+            if(cfg_save(CFG_PATH, &disk) == 0){
+                g_cfg = disk;
+                s_pending_rotated[0] = 0;
+                log_msg("Discord token rotation saved");
+            } else {
+                strncpy(s_pending_rotated, rotated,
+                        sizeof s_pending_rotated - 1);
+                s_pending_rotated[sizeof s_pending_rotated - 1] = 0;
+                strncpy(g_cfg.token, rotated, sizeof g_cfg.token - 1);
+                g_cfg.token[sizeof g_cfg.token - 1] = 0;
+                log_msg("WARN: rotated token active in memory; config save failed (will retry)");
+            }
+            strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
+            s_dc.token[sizeof s_dc.token - 1] = 0;
+        }
         if(lk >= 0) cfg_unlock(lk);
-        memset(rotated, 0, sizeof rotated);
-        return;
     }
-    if(!loaded) disk = g_cfg;
-    strncpy(disk.token, rotated, sizeof disk.token - 1);
-    disk.token[sizeof disk.token - 1] = 0;
-    if(cfg_save(CFG_PATH, &disk) == 0){
-        g_cfg = disk;
-        s_pending_rotated[0] = 0;
-        log_msg("Discord token rotation saved");
-    } else {
-        strncpy(s_pending_rotated, rotated, sizeof s_pending_rotated - 1);
-        s_pending_rotated[sizeof s_pending_rotated - 1] = 0;
-        strncpy(g_cfg.token, rotated, sizeof g_cfg.token - 1);
-        g_cfg.token[sizeof g_cfg.token - 1] = 0;
-        log_msg("WARN: rotated token active in memory; config save failed (will retry)");
+
+    const char *live = s_dc.token;
+    uint64_t live_hash = gw_token_hash(live);
+    int changed = 0;
+
+    if(have_rot || manual_override){
+        /* A new token invalidates the old signed QoS block. */
+        if(s_gw.qos_token[0] || s_gw.token_hash != live_hash){
+            memset(s_gw.qos_token, 0, sizeof s_gw.qos_token);
+            s_gw.token_hash = live_hash;
+            changed = 1;
+        }
     }
-    strncpy(s_dc.token, rotated, sizeof s_dc.token - 1);
-    s_dc.token[sizeof s_dc.token - 1] = 0;
-    if(lk >= 0) cfg_unlock(lk);
+
+    if(have_qos){
+        if(strcmp(qos_owner, live) != 0){
+            log_msg("ignoring stale QoS token (bound to a different token)");
+        } else if(strcmp(s_gw.qos_token, qos) != 0 ||
+                  s_gw.token_hash != live_hash){
+            strncpy(s_gw.qos_token, qos, sizeof s_gw.qos_token - 1);
+            s_gw.qos_token[sizeof s_gw.qos_token - 1] = 0;
+            s_gw.token_hash = live_hash;
+            changed = 1;
+            log_msg("Discord QoS token updated");
+        }
+    }
+
+    if(!changed && !s_gw_dirty && s_gw.qos_token[0] &&
+       s_gw.token_hash != live_hash){
+        /* Config token edited by hand: drop QoS bound to the old token. */
+        memset(s_gw.qos_token, 0, sizeof s_gw.qos_token);
+        s_gw.token_hash = live_hash;
+        changed = 1;
+    }
+
+    if(changed) s_gw_dirty = 1;
+    if(s_gw_dirty){
+        if(gw_state_save(GW_STATE_PATH, &s_gw) == 0){
+            s_gw_dirty = 0;
+        } else {
+            log_msg("WARN: gateway state save failed; keeping in memory (will retry)");
+        }
+    }
     memset(rotated, 0, sizeof rotated);
+    memset(qos, 0, sizeof qos);
 }
 
 /* Persist the live session (atomic tmp+rename). Called on every
@@ -416,6 +499,7 @@ int daemon_run(void){
     if(!g_cfg.enabled){ log_msg("disabled in config; exiting"); health_mark_clean(); log_close(); return 0; }
     log_set_debug(g_cfg.debug);
     if(g_cfg.debug) log_dbg("debug logging on (config)");
+    gw_state_init_once();
     /* Boot census. MUST come after cfg_load(): an earlier revision printed this
      * before the load and so reported the zero-initialised global, which made a
      * correctly enabled pkgzone_enabled read as "off". */
@@ -523,7 +607,9 @@ int daemon_run(void){
             continue;
         }
         if(rejected_token[0]) memset(rejected_token, 0, sizeof rejected_token);
-        int rc = discord_connect(&s_dc, g_cfg.token);
+        const char *qos_for_token = gw_state_qos_for_token(&s_gw, g_cfg.token);
+        int rc = discord_connect(&s_dc, g_cfg.token, qos_for_token,
+                                 s_gw.installation_id);
         if(rc == -2){
             /* Keep the daemon alive, but do not identify repeatedly with a
              * credential the gateway has explicitly rejected. */
@@ -548,7 +634,7 @@ int daemon_run(void){
             if(sleep_stop(wait)) break;
             continue;
         }
-        persist_rotated_token();
+        persist_gateway_credentials();
         if(!announced_connected || connect_failed_since_ok){
             notify_show("Connected to Discord");
             announced_connected = 1;
@@ -919,7 +1005,7 @@ int daemon_run(void){
             /* service the gateway every pass (~1s): heartbeats must never be
              * more than a second or two late or the server drops us */
             int tr = discord_tick(&s_dc);
-            persist_rotated_token();
+            persist_gateway_credentials();
                 if(tr == -2){
                 /* Token rejected mid-session: wait for a credential change. */
                 snprintf(rejected_token, sizeof rejected_token, "%s", g_cfg.token);
@@ -961,6 +1047,9 @@ int daemon_run(void){
     memset(g_cfg.token, 0, sizeof g_cfg.token);
     memset(rejected_token, 0, sizeof rejected_token);
     memset(s_pending_rotated, 0, sizeof s_pending_rotated);
+    gw_state_defaults(&s_gw);
+    s_gw_loaded = 0;
+    s_gw_dirty = 0;
     discord_clear_credentials(&s_dc);
     health_mark_clean();
     log_close();

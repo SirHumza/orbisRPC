@@ -363,6 +363,8 @@ static void ws_capture_token(ws_t *w){
         if(w->env.have_op && w->env.have_t){
             memset(w->env.auth_token, 0, sizeof w->env.auth_token);
             w->env.have_auth_token = 0;
+            memset(w->env.qos_token, 0, sizeof w->env.qos_token);
+            w->env.have_qos_token = 0;
         }
         return;
     }
@@ -371,6 +373,12 @@ static void ws_capture_token(ws_t *w){
     else {
         memset(w->env.auth_token, 0, sizeof w->env.auth_token);
         w->env.have_auth_token = 0;
+    }
+    if(!w->rotated_qos[0])
+        ws_env_take_qos_token(&w->env, w->rotated_qos, sizeof w->rotated_qos);
+    else {
+        memset(w->env.qos_token, 0, sizeof w->env.qos_token);
+        w->env.have_qos_token = 0;
     }
 }
 

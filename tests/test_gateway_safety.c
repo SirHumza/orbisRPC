@@ -5,6 +5,7 @@
  */
 #include <assert.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../orbisrpc/discord.c"
@@ -12,6 +13,7 @@
 #include "../orbisrpc/ws_frag.c"
 #include "../orbisrpc/ws_frame.h"
 #include "../orbisrpc/ws_frame.c"
+#include "../orbisrpc/gwstate.c"
 
 static int64_t fake_now;
 static int sent;
@@ -43,8 +45,15 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     if(connect_script){ w->connected = 1; return 0; }
     return -1;
 }
+static char last_sent[8192];
 int ws_send_text(ws_t *w, const char *msg, size_t len){
-    (void)w; (void)msg; sent++; return (int)len;
+    (void)w;
+    sent++;
+    if(msg && len < sizeof last_sent){
+        memcpy(last_sent, msg, len);
+        last_sent[len] = 0;
+    }
+    return (int)len;
 }
 int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *op, int *fin){
     (void)w;
@@ -109,14 +118,112 @@ static void test_identify_shape(void){
     assert(token && !strcmp(token->str, "test-token"));
     assert(jl_obj_get(data, "qos_token") == NULL);
     const jl_val_t *caps = jl_obj_get(data, "capabilities");
-    assert(caps && caps->type == JL_NUMBER && caps->inum == 16125);
-    assert((caps->inum & 256) == 0); /* AUTH_TOKEN_REFRESH must stay off */
+    assert(caps && caps->type == JL_NUMBER && caps->inum == 1734653);
+    assert((caps->inum & 256) == 256); /* official value includes bit 8 */
     const jl_val_t *props = jl_obj_get(data, "properties");
     assert(props && props->type == JL_OBJECT);
     const jl_val_t *browser = jl_obj_get(props, "browser");
     assert(browser && browser->type == JL_STRING &&
            !strcmp(browser->str, "Discord Client"));
+    const jl_val_t *v = jl_obj_get(props, "device");
+    assert(v && v->type == JL_STRING && !v->str[0]);
+    v = jl_obj_get(props, "client_version");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "0.0.421"));
+    v = jl_obj_get(props, "os_version");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "10.0.22631"));
+    v = jl_obj_get(props, "os_sdk_version");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "10"));
+    v = jl_obj_get(props, "client_build_number");
+    assert(v && v->type == JL_NUMBER && v->inum == 663810);
+    v = jl_obj_get(props, "native_build_number");
+    assert(v && v->type == JL_NUMBER && v->inum == 0);
+    v = jl_obj_get(props, "client_app_state");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "unfocused"));
+    v = jl_obj_get(props, "gateway_connect_reasons");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "COLD_START"));
+    v = jl_obj_get(props, "is_fast_connect");
+    assert(v && v->type == JL_BOOL && v->num == 0);
+    v = jl_obj_get(props, "installation_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    v = jl_obj_get(props, "client_launch_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    assert(jl_obj_get(props, "launch_signature") == NULL);
+    const jl_val_t *cs = jl_obj_get(data, "client_state");
+    assert(cs && cs->type == JL_OBJECT);
+    v = jl_obj_get(cs, "guild_versions");
+    assert(v && v->type == JL_OBJECT);
+    v = jl_obj_get(cs, "highest_last_message_id");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "0"));
+    v = jl_obj_get(cs, "user_settings_version");
+    assert(v && v->type == JL_NUMBER && v->inum == -1);
+    v = jl_obj_get(cs, "api_code_version");
+    assert(v && v->type == JL_NUMBER && v->inum == 0);
+    const jl_val_t *pr = jl_obj_get(data, "presence");
+    assert(pr && pr->type == JL_OBJECT);
+    v = jl_obj_get(pr, "since");
+    assert(v && v->type == JL_NUMBER && v->inum == 0);
     jl_free(identify);
+
+    /* _ex emits qos_token only when present and keeps installation_id. */
+    const char *inst = "11111111-2222-4333-8444-555555555555";
+    identify = discord_build_identify_ex("test-token", "d3FwcGVk", inst);
+    assert(identify);
+    data = jl_obj_get(identify, "d");
+    v = jl_obj_get(data, "qos_token");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "d3FwcGVk"));
+    props = jl_obj_get(data, "properties");
+    v = jl_obj_get(props, "installation_id");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, inst));
+    jl_free(identify);
+    identify = discord_build_identify_ex("test-token", "", inst);
+    assert(identify);
+    data = jl_obj_get(identify, "d");
+    assert(jl_obj_get(data, "qos_token") == NULL);
+    jl_free(identify);
+}
+
+static void test_qos_token_wrap(void){
+    /* DerivedQosData bytes: field1 bytes "hi" (12 02 68 69) + field3 varint */
+    const unsigned char derived[] = {0x0a, 0x02, 'h', 'i', 0x18, 0x07};
+    char derived_b64[64], wrapped[128], expected[160];
+    b64_encode(derived, sizeof derived, derived_b64);
+    assert(discord_wrap_qos_token(derived_b64, 1, wrapped,
+                                  sizeof wrapped) == 0);
+    /* QosToken: field1 {is_active:true} = 0a 02 08 01, field2 = derived */
+    unsigned char raw[96];
+    size_t w = 0;
+    raw[w++] = 0x0a; raw[w++] = 0x02; raw[w++] = 0x08; raw[w++] = 0x01;
+    raw[w++] = 0x12; raw[w++] = (unsigned char)sizeof derived;
+    memcpy(raw + w, derived, sizeof derived); w += sizeof derived;
+    b64_encode(raw, w, expected);
+    assert(!strcmp(wrapped, expected));
+    /* active=0 flips only the client_provided flag */
+    assert(discord_wrap_qos_token(derived_b64, 0, wrapped,
+                                  sizeof wrapped) == 0);
+    assert(wrapped[4] == 'A' || wrapped[4] == 'B' || wrapped[4] == 'C' ||
+           wrapped[4] == 'D'); /* decodes to 0a 02 08 00 ... */
+    unsigned char chk[96];
+    int n = b64_decode(wrapped, chk, sizeof chk);
+    assert(n == (int)w);
+    assert(chk[0] == 0x0a && chk[1] == 0x02 && chk[2] == 0x08 &&
+           chk[3] == 0x00);
+    assert(discord_wrap_qos_token("not base64!", 1, wrapped,
+                                  sizeof wrapped) == -1);
+    assert(discord_wrap_qos_token(derived_b64, 1, wrapped, 8) == -1);
+    assert(discord_wrap_qos_token(NULL, 1, wrapped, sizeof wrapped) == -1);
+}
+
+static void test_b64_decode_bounds(void){
+    unsigned char out[8];
+    assert(b64_decode("", out, sizeof out) == -1);
+    assert(b64_decode("AAAA", out, sizeof out) == 3);
+    assert(b64_decode("AA==", out, sizeof out) == 1);
+    assert(b64_decode("AAA=", out, sizeof out) == 2);
+    assert(b64_decode("A===", out, sizeof out) == -1);
+    assert(b64_decode("AA=A", out, sizeof out) == -1);
+    assert(b64_decode("!!!!", out, sizeof out) == -1);
+    assert(b64_decode("AAAA", out, 2) == -1);
+    assert(b64_decode("AA==", NULL, sizeof out) == -1);
 }
 
 static void test_rotation_take_validation(void){
@@ -133,18 +240,163 @@ static void test_rotation_take_validation(void){
     assert(d.ws.rotated_token[0] == 0);
 }
 
+static void test_qos_take_validation(void){
+    discord_t d;
+    char out[64] = {0};
+    memset(&d, 0, sizeof d);
+    strcpy(d.ws.rotated_qos, "QUJD");
+    assert(discord_take_rotated_qos(&d, out, 4) == -1);
+    assert(!strcmp(d.ws.rotated_qos, "QUJD"));
+    assert(discord_take_rotated_qos(&d, out, sizeof out) == 1);
+    assert(!strcmp(out, "QUJD") && d.ws.rotated_qos[0] == 0);
+    strcpy(d.ws.rotated_qos, "bad qos!");
+    assert(discord_take_rotated_qos(&d, out, sizeof out) == -1);
+    assert(d.ws.rotated_qos[0] == 0);
+    strcpy(d.ws.rotated_qos, "QUJD");
+    assert(discord_take_rotated_qos(&d, out, 5) == 1);
+}
+
 static void test_credentials_clear_after_session(void){
     discord_t d;
     memset(&d, 0, sizeof d);
     strcpy(d.token, "session-token");
+    strcpy(d.qos_token, "wrapped-qos");
     strcpy(d.ws.rotated_token, "rotated-token");
+    strcpy(d.ws.rotated_qos, "rotated-qos");
     strcpy(d.ws.env.auth_token, "captured-token");
     d.ws.env.have_auth_token = 1;
+    strcpy(d.ws.env.qos_token, "captured-qos");
+    d.ws.env.have_qos_token = 1;
     discord_clear_credentials(&d);
     assert(!d.token[0]);
+    assert(!d.qos_token[0]);
     assert(!d.ws.rotated_token[0]);
+    assert(!d.ws.rotated_qos[0]);
     assert(!d.ws.env.auth_token[0]);
     assert(!d.ws.env.have_auth_token);
+    assert(!d.ws.env.qos_token[0]);
+    assert(!d.ws.env.have_qos_token);
+}
+
+static void test_connect_sends_qos_and_installation(void){
+    discord_t d;
+    const char *inst = "11111111-2222-4333-8444-555555555555";
+    const unsigned char derived[] = {0x0a, 0x02, 'h', 'i'};
+    char derived_b64[32];
+    b64_encode(derived, sizeof derived, derived_b64);
+    connect_script = 1;
+    auth_step = 0;
+    sent = 0;
+    last_sent[0] = 0;
+    assert(discord_connect(&d, "test-token", derived_b64, inst) == 0);
+    assert(!strcmp(d.installation_id, inst));
+    assert(!strcmp(discord_installation_id(), inst));
+    assert(d.qos_token[0]);
+    jl_val_t *sent_json = jl_parse(last_sent, strlen(last_sent));
+    assert(sent_json && sent_json->type == JL_OBJECT);
+    const jl_val_t *sd = jl_obj_get(sent_json, "d");
+    assert(sd && sd->type == JL_OBJECT);
+    const jl_val_t *q = jl_obj_get(sd, "qos_token");
+    assert(q && q->type == JL_STRING && !strcmp(q->str, d.qos_token));
+    const jl_val_t *sp = jl_obj_get(sd, "properties");
+    const jl_val_t *si = jl_obj_get(sp, "installation_id");
+    assert(si && si->type == JL_STRING && !strcmp(si->str, inst));
+    jl_free(sent_json);
+    connect_script = 0;
+    discord_clear_credentials(&d);
+    /* installation_id is not a secret; it stays available for REST headers */
+    assert(!strcmp(discord_installation_id(), inst));
+}
+
+static void test_ws_env_captures_qos_token(void){
+    ws_env_t env;
+    ws_env_init(&env);
+    /* qos_token arrives BEFORE auth_token, both at depth 2, with decoys. */
+    const char *a = "{\"op\":0,\"t\":\"READY\",\"d\":{"
+                    "\"meta\":{\"qos_token\":\"nested-decoy\"},"
+                    "\"qos_token\":\"ZGVyaXZlZC0x\",\"pad\":\"";
+    const char *b = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    const char *c = "\",\"auth_token\":\"rotated-Q\"}}";
+    ws_env_feed(&env, (const unsigned char *)a, strlen(a));
+    ws_env_feed(&env, (const unsigned char *)b, strlen(b));
+    assert(env.have_qos_token);
+    assert(!env.have_auth_token);
+    ws_env_feed(&env, (const unsigned char *)c, strlen(c));
+    char out[64] = {0};
+    assert(ws_env_take_qos_token(&env, out, 4) == -1);
+    assert(env.have_qos_token);
+    assert(ws_env_take_qos_token(&env, out, sizeof out) == 1);
+    assert(!strcmp(out, "ZGVyaXZlZC0x"));
+    assert(ws_env_take_qos_token(&env, out, sizeof out) == 0);
+    assert(ws_env_take_auth_token(&env, out, sizeof out) == 1);
+    assert(!strcmp(out, "rotated-Q"));
+    /* Split key + value across single-byte feeds. */
+    ws_env_init(&env);
+    const char *full = "{\"op\":0,\"t\":\"READY\",\"d\":{"
+                       "\"qos_token\":\"QUJD\",\"auth_token\":\"ROT\"}}";
+    for(size_t i = 0; full[i]; i++)
+        ws_env_feed(&env, (const unsigned char *)full + i, 1);
+    out[0] = 0;
+    assert(ws_env_take_qos_token(&env, out, sizeof out) == 1);
+    assert(!strcmp(out, "QUJD"));
+    assert(ws_env_take_auth_token(&env, out, sizeof out) == 1);
+    assert(!strcmp(out, "ROT"));
+    /* Non-READY events never expose either value. */
+    ws_env_init(&env);
+    const char *ev = "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{"
+                     "\"qos_token\":\"nope\",\"auth_token\":\"nope\"}}";
+    ws_env_feed(&env, (const unsigned char *)ev, strlen(ev));
+    assert(env.have_qos_token && env.have_auth_token);
+    out[0] = 0;
+    assert(ws_env_take_qos_token(&env, out, sizeof out) == 0);
+    assert(ws_env_take_auth_token(&env, out, sizeof out) == 0);
+    assert(out[0] == 0);
+}
+
+static void test_gwstate_roundtrip_and_binding(void){
+    const char *path = "/tmp/orbisrpc-gwstate-test.json";
+    gw_state_t s;
+    remove(path);
+    gw_state_defaults(&s);
+    assert(gw_token_hash("tok-A") != gw_token_hash("tok-B"));
+    assert(gw_token_hash("") == gw_token_hash(NULL));
+    assert(gw_token_hash("tok-A") == gw_token_hash("tok-A"));
+    assert(gw_state_load(path, &s) == -1);
+    assert(!s.installation_id[0] && !s.qos_token[0]);
+    assert(gw_state_ensure_installation(&s) == 1);
+    assert(strlen(s.installation_id) == 36);
+    assert(gw_state_ensure_installation(&s) == 0);
+    strcpy(s.qos_token, "ZGVyaXZlZC0x");
+    s.token_hash = gw_token_hash("tok-A");
+    assert(gw_state_save(path, &s) == 0);
+    assert(access(path, F_OK) == 0);
+    gw_state_t l;
+    gw_state_defaults(&l);
+    assert(gw_state_load(path, &l) == 0);
+    assert(!strcmp(l.installation_id, s.installation_id));
+    assert(!strcmp(l.qos_token, s.qos_token));
+    assert(l.token_hash == s.token_hash);
+    assert(!strcmp(gw_state_qos_for_token(&l, "tok-A"), "ZGVyaXZlZC0x"));
+    assert(gw_state_qos_for_token(&l, "tok-B") == NULL);
+    assert(gw_state_qos_for_token(&l, "") == NULL);
+    /* Old-format file (extra fields ignored, hex hash parsed). */
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token_hash\":\"9c2fea92354100b4\",\"rejected_hash\":\"x\","
+          "\"identify_count\":1}", f);
+    fclose(f);
+    assert(gw_state_load(path, &l) == 0);
+    assert(l.token_hash == 0x9c2fea92354100b4ULL);
+    assert(!l.qos_token[0]);
+    /* Invalid JSON leaves defaults in place. */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{not json", f);
+    fclose(f);
+    strcpy(l.installation_id, "keep");
+    assert(gw_state_load(path, &l) == -1);
+    assert(!l.installation_id[0]);
+    remove(path);
 }
 
 static void test_first_heartbeat_ack_window(void){
@@ -177,7 +429,7 @@ static void test_connect_resets_session_state_before_identify(void){
     memcpy(d.pending_presence, "old", 3);
     connect_script = 1;
     auth_step = 0;
-    assert(discord_connect(&d, "test-token") == 0);
+    assert(discord_connect(&d, "test-token", NULL, NULL) == 0);
     assert(d.connected && d.seq == 42);
     assert(!d.sent_hb && d.presence_next == 0);
     assert(d.presence_sent_at[0] == 0 && d.pending_presence_len == 0);
@@ -191,7 +443,7 @@ static void test_auth_heartbeat_request_is_answered_before_ready(void){
     auth_step = 0;
     auth_heartbeat_script = 1;
     sent = 0;
-    assert(discord_connect(&d, "test-token") == 0);
+    assert(discord_connect(&d, "test-token", NULL, NULL) == 0);
     assert(sent == 2); /* IDENTIFY and the requested heartbeat */
     assert(d.sent_hb && d.last_heartbeat == fake_now);
     auth_heartbeat_script = 0;
@@ -205,7 +457,7 @@ static void test_connect_rejects_credentials_that_do_not_fit(void){
     memset(long_token, 'x', sizeof long_token - 1);
     long_token[sizeof long_token - 1] = 0;
     connect_attempts = 0;
-    assert(discord_connect(&d, long_token) == -1);
+    assert(discord_connect(&d, long_token, NULL, NULL) == -1);
     assert(!d.token[0] && connect_attempts == 0);
 }
 
@@ -259,7 +511,7 @@ static void test_out_of_range_hello_heartbeat_interval_uses_default(void){
     connect_script = 1;
     auth_step = 0;
     script_hello = hello;
-    assert(discord_connect(&d, "test-token") == 0);
+    assert(discord_connect(&d, "test-token", NULL, NULL) == 0);
     assert(d.hb_interval_ms == 45000);
     script_hello = NULL;
     connect_script = 0;
@@ -494,8 +746,14 @@ static void test_split_ready_rotation_with_decoys(void){
 int main(void){
     test_malformed_numbers();
     test_identify_shape();
+    test_qos_token_wrap();
+    test_b64_decode_bounds();
     test_rotation_take_validation();
+    test_qos_take_validation();
     test_credentials_clear_after_session();
+    test_connect_sends_qos_and_installation();
+    test_ws_env_captures_qos_token();
+    test_gwstate_roundtrip_and_binding();
     test_first_heartbeat_ack_window();
     test_connect_resets_session_state_before_identify();
     test_auth_heartbeat_request_is_answered_before_ready();
