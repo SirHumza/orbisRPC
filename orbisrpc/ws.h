@@ -46,6 +46,8 @@ typedef struct {
     char rotated_qos[WS_ENV_QOS_TOKEN_CAP]; /* READY.qos_token; never logged */
     int env_active;             /* 1 while an oversized frame is being drained */
     int env_reported;          /* envelope already handed back for this frame */
+    int frag_stream;            /* 1 while a fragmented data message streams
+                                 * through the envelope scraper */
     int grow_warned;            /* rbuf realloc already logged a failure */
 } ws_t;
 
