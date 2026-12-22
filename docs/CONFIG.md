@@ -14,7 +14,15 @@ permissions (`0600`) because the token grants full account access.
 | `token` | `"SET_ME"` | Discord user session token (**required**). Full account access — never share it, never commit it. A gateway `4004` means Discord rejected the login; check Discord's account recovery prompts, then enter a fresh token if the account is healthy. |
 | `qos_token` | `""` | Server-issued Gateway session data. Managed automatically, stored with the same owner-only permissions as the config, and cleared when the account token changes. |
 | `application_id` | `"1536977374795538532"` | Only needed for custom uploaded-asset images. |
-| `enabled` | `1` | Master switch. |
+| `enabled` | `true` | Master switch. Set the JSON boolean to `false` to stop the daemon without a reboot. |
+
+A running daemon looks for an explicit `"enabled": false` about every five
+seconds during normal polling and reconnect backoff. It tries to clear the
+published activity, disconnects, and exits. Temporarily invalid edits do not
+stop it; make sure the complete file was saved. Five seconds is the polling cadence, not a shutdown deadline: an
+in-progress socket, resolver or disk call is not interrupted and the daemon
+checks again when control returns. To start again, set `"enabled": true` and
+launch the daemon normally.
 
 ## Presence text
 

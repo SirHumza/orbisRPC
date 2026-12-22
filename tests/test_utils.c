@@ -74,10 +74,9 @@ int test_ws_send_ok = 0, test_ws_send_calls = 0, test_ws_recv_idle = 0;
 
 /* Portable temp dir (mkdtemp needs feature macros this toolchain lacks). */
 static int make_tmpdir(char *out, size_t cap){
-    static int seq = 0;
-    snprintf(out, cap, "/tmp/orx_test_%d_%d", (int)getpid(), seq++);
-    if(mkdir(out, 0700) != 0) return -1;
-    return 0;
+    int n = snprintf(out, cap, "/tmp/orx_test_XXXXXX");
+    if(n < 0 || (size_t)n >= cap) return -1;
+    return mkdtemp(out) ? 0 : -1;
 }
 
 static void test_json(void) {
@@ -792,6 +791,35 @@ static void test_health_safe_mode(void) {
     assert(health_boot_note_crash() == 0);
     health_mark_healthy();
 }
+static void test_health_failed_writeback(void) {
+    char dir[64], count[128], stage[128], marker[128];
+    assert(make_tmpdir(dir, sizeof dir) == 0);
+    health_set_base(dir);
+    snprintf(count, sizeof count, "%s/crash.count", dir);
+    snprintf(stage, sizeof stage, "%s/crash.count.new", dir);
+    snprintf(marker, sizeof marker, "%s/boot.dirty", dir);
+
+    /* A failed marker writeback on a clean boot must not publish the staging file. */
+    health_fail_sync_for_test(1);
+    assert(health_boot_note_crash() == 0);
+    assert(access(marker, F_OK) == -1);
+    health_fail_sync_for_test(0);
+
+    assert(health_boot_note_crash() == 0);
+    assert(health_boot_note_crash() == 0);
+    health_fail_sync_for_test(1);
+    assert(health_boot_note_crash() == 0);
+    health_fail_sync_for_test(0);
+    FILE *f = fopen(count, "rb");
+    int n = 0;
+    assert(f && fscanf(f, "%d", &n) == 1 && n == 1);
+    assert(fclose(f) == 0);
+    assert(access(stage, F_OK) == -1 && access(marker, F_OK) == 0);
+    assert(health_boot_note_crash() == 0); /* retries count=2 */
+    assert(health_boot_note_crash() == 1); /* count=3 -> safe mode */
+    health_mark_clean();
+    assert(rmdir(dir) == 0);
+}
 static void test_base64(void) {
     char out[32];
     assert(b64_encode((const unsigned char *)"", 0, out) == 0);
@@ -802,6 +830,55 @@ static void test_base64(void) {
     assert(strcmp(out, "Zm8=") == 0);
     assert(b64_encode((const unsigned char *)"foo", 3, out) == 4);
     assert(strcmp(out, "Zm9v") == 0);
+}
+
+static void write_switch_fixture(const char *path, const char *json){
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(json, f) >= 0);
+    assert(fclose(f) == 0);
+}
+
+static void test_live_config_master_switch(void){
+    char dir[64], path[96], edit[96];
+    assert(make_tmpdir(dir, sizeof dir) == 0);
+    snprintf(path, sizeof path, "%s/config.json", dir);
+    snprintf(edit, sizeof edit, "%s/config.json.new", dir);
+    int64_t next = 0;
+    write_switch_fixture(path, "{\"enabled\":true}");
+    assert(cfg_disable_poll(path, 100, &next) == 0);
+    assert(next == 105);
+    write_switch_fixture(edit, "{\"enabled\":false}");
+    assert(rename(edit, path) == 0);
+    assert(cfg_disable_poll(path, 104, &next) == 0);
+    assert(next == 105);
+    assert(cfg_disable_poll(path, 105, &next) == 1);
+    assert(next == 110);
+    cfg_t c;
+    cfg_defaults(&c);
+    assert(cfg_load(path, &c) == 0 && c.enabled == 0);
+
+    const char *invalid[] = {
+        "{\"enabled\":false,",
+        "{\"enabled\":false,\"enabled\":true}",
+        "{\"enabled\":0}",
+        "{\"other\":{\"enabled\":false}}",
+        "{\"enabled\\u0000\":false}",
+        "[{\"enabled\":false}]",
+        "{\"enabled\":false}suffix",
+    };
+    for(size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++){
+        write_switch_fixture(path, invalid[i]);
+        assert(cfg_disable_poll(path, next, &next) == 0);
+    }
+    write_switch_fixture(path, "\xef\xbb\xbf{\"enabled\":false}");
+    assert(cfg_disable_poll(path, next, &next) == 1);
+    assert(unlink(path) == 0);
+    assert(cfg_disable_poll(path, next, &next) == 0);
+    assert(mkfifo(path, 0600) == 0);
+    alarm(3); /* Regression guard: do not hang on a special file. */
+    assert(cfg_disable_poll(path, next, &next) == 0);
+    alarm(0);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
 }
 
 static void test_cfg_titles(void) {
@@ -1232,6 +1309,41 @@ static void test_sess_reset_clears_session(void){
     assert(s.last_reconcile == 0);
 }
 
+static void test_legacy_ledger_resume_segments(void){
+    daemon_sess_t s;
+    daemon_sess_reset(&s);
+    const int64_t display_epoch = 1700000000;
+    s.started = display_epoch;
+    daemon_sess_begin_segment(&s, 5);
+    int64_t first = daemon_sess_take_segment(&s, 45);
+    assert(first == 40);
+    assert(daemon_sess_take_segment(&s, 45) == 0);
+
+    /* After a 100-second gap, the UI keeps its original display epoch.
+     * Previously the next close wrote all 160 elapsed wall seconds again. */
+    daemon_sess_begin_segment(&s, 145);
+    int64_t resumed = daemon_sess_take_segment(&s, 165);
+    assert(s.started == display_epoch);
+    assert(resumed == 20 && first + resumed == 60);
+
+    /* Wall-clock changes cannot affect the segment. An invalid monotonic
+     * sample must not persist a negative duration. */
+    daemon_sess_begin_segment(&s, 200);
+    s.started = display_epoch - 3600;
+    assert(daemon_sess_take_segment(&s, 202) == 2);
+    daemon_sess_begin_segment(&s, 210);
+    assert(daemon_sess_take_segment(&s, 209) == 0);
+    assert(daemon_sess_take_segment(&s, 211) == 0);
+    daemon_sess_begin_segment(&s, 0);
+    assert(daemon_sess_take_segment(&s, 1) == 1);
+
+    /* A supervisor restart must not infer active play from an old UI epoch. */
+    daemon_sess_begin_segment(&s, 220);
+    daemon_sess_reset(&s);
+    s.started = display_epoch;
+    assert(daemon_sess_take_segment(&s, 250) == 0);
+}
+
 static void test_session_restore_validation(void){
     assert(daemon_session_restore_valid("CUSA12345", 9, 1700000000.0));
     assert(!daemon_session_restore_valid("CUSA12345", 9, 1e300));
@@ -1387,6 +1499,30 @@ static void test_procwalk(void) {
     assert(procwalk_count_comm(buf, 16, NULL) == -1);
     assert(procwalk_count_comm(buf, 16, "") == -1);
     assert(procwalk_first_structsize(NULL, 16) == 0);
+}
+
+static void test_lock_census_multiple_payloads(void){
+    unsigned char buf[256] = {0};
+    const int first = 2468, owner = 9012;
+    size_t at = put_rec(buf, 0, 64, 24, "Payload");
+    put_i32(buf + 8, first);
+    at = put_rec(buf, at, 64, 24, "Payload");
+    put_i32(buf + 64 + 8, owner);
+
+    /* Reproduce the old rule: matching the first name did not establish
+     * whether this lock owner appeared in another record. */
+    const unsigned char *rec = NULL;
+    size_t recsz = 0;
+    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
+    assert(procwalk_record_has_i32(rec, recsz, owner) == 0);
+
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", first) == 1);
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", owner) == 1);
+    assert(procwalk_named_records_have_i32(buf, at, "Payload", 7654) == 0);
+    assert(procwalk_named_records_have_i32(buf, at, "Other", owner) == -2);
+    assert(procwalk_named_records_have_i32(buf, at - 1, "Payload", owner) == -1);
+    assert(procwalk_named_records_have_i32(buf, at + 1, "Payload", 7654) == -1);
+    assert(procwalk_named_records_have_i32(buf, 0, "Payload", owner) == -1);
 }
 
 /* --- procwalk: record lookup + offset-free pid search -----------------
@@ -2058,6 +2194,7 @@ int main(void) {
     test_gamecache();
     test_fw_normalize();
     test_procwalk();
+    test_lock_census_multiple_payloads();
     test_procwalk_find_and_pid();
     test_procwalk_any_record_pid();
     test_json();
@@ -2077,6 +2214,8 @@ int main(void) {
     test_base64();
     test_art_parse();
     test_health_safe_mode();
+    test_health_failed_writeback();
+    test_live_config_master_switch();
     test_cfg_titles();
     test_cfg_learn();
     test_appdb();
@@ -2090,6 +2229,7 @@ int main(void) {
     test_time_apply_steps_and_zeroes();
     test_time_apply_set_fails_keeps_offset();
     test_sess_reset_clears_session();
+    test_legacy_ledger_resume_segments();
     test_session_restore_validation();
     test_supervise_run_returns_body_code();
     test_fault_delay_progression();

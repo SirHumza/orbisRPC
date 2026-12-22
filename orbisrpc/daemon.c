@@ -33,6 +33,16 @@
 extern cfg_t g_cfg;
 
 static volatile sig_atomic_t s_stop = 0;
+static int64_t s_disable_next_check;
+
+static int stop_if_config_disabled(void){
+    if(!s_stop && cfg_disable_poll(CFG_PATH, orbis_mono_s(), &s_disable_next_check)){
+        log_msg("disabled in config; stopping presence");
+        daemon_request_stop();
+    }
+    return s_stop;
+}
+
 
 /* Session/detection state, hoisted to file scope. These were function
  * statics inside daemon_run, which meant a supervisor retry — a second
@@ -92,7 +102,7 @@ static void daemon_arm_signal(int sig){
  * so we never hang on a long backoff. Returns 1 stopped. */
 static int sleep_stop(int secs){
     for(int i = 0; i < secs; i++){
-        if(s_stop) return 1;
+        if(stop_if_config_disabled()) return 1;
         sleep(1);
     }
     return s_stop;
@@ -324,8 +334,9 @@ static void sess_save(const char *tid, const char *name, int64_t started){    jl
     free(s);
 }
 
-/* Playtime ledger: append-only "<title_id> <name> <seconds>" per finished
- * session. Totals are computed by readers (app/docs); the daemon only
+/* Legacy playtime ledger: append-only "<title_id> <name> <seconds>" per
+ * finished observed segment. The display timer may span multiple segments
+ * but is never used for duration. Readers compute totals; the daemon only
  * appends, so a corrupt ledger can never break the runtime. Bounded by
  * one rotation generation: ~40 bytes per line means 64KB is years of
  * sessions, and readers that want full history sum both files. */
@@ -333,8 +344,8 @@ static void sess_save(const char *tid, const char *name, int64_t started){    jl
 #define LEDGER_PATH "/data/orbisRPC/playtime.log"
 #define LEDGER_PREV "/data/orbisRPC/playtime.log.1"
 static void ledger_append(const char *tid, const char *name,
-                          int64_t started, int64_t ended){
-    if(!tid || !tid[0] || ended <= started || started <= 0) return;
+                          int64_t seconds){
+    if(!tid || !tid[0] || seconds <= 0) return;
     struct stat st;
     if(stat(LEDGER_PATH, &st) == 0 && (uint64_t)st.st_size > LEDGER_CAP){
         remove(LEDGER_PREV);
@@ -343,7 +354,7 @@ static void ledger_append(const char *tid, const char *name,
     FILE *f = fopen(LEDGER_PATH, "ab");
     if(!f) return;
     fprintf(f, "%s %s %lld\n", tid, (name && name[0]) ? name : "?",
-            (long long)(ended - started));
+            (long long)seconds);
     fclose(f);
 }
 
@@ -386,6 +397,7 @@ int daemon_run(void){
      * s_stop is deliberately NOT cleared: a stop requested while the
      * supervisor was backing off must stick. */
     daemon_sess_reset(&s_sess);
+    s_disable_next_check = 0;
     s_in_settings = s_in_browser = -1;
     s_settings_posted = s_browser_posted = 0;
     memset(&s_dc, 0, sizeof s_dc);
@@ -438,7 +450,16 @@ int daemon_run(void){
     } else if(config_lock < 0)
         log_msg("WARN: config lock unavailable; using defaults until reload");
     cfg_unlock(config_lock);
-    if(!g_cfg.enabled){ log_msg("disabled in config; exiting"); health_mark_clean(); log_close(); return 0; }
+    if(!g_cfg.enabled){
+        log_msg("disabled in config; exiting");
+        daemon_request_stop();
+    }
+    if(stop_if_config_disabled()){
+        health_mark_clean();
+        lock_release();
+        log_close();
+        return 0;
+    }
     log_set_debug(g_cfg.debug);
     if(g_cfg.debug) log_dbg("debug logging on (config)");
     /* Boot census. MUST come after cfg_load(): an earlier revision printed this
@@ -467,6 +488,7 @@ int daemon_run(void){
         health_mark_healthy();
         log_msg("FATAL: put your Discord user token in %s as \"token\":\"...\"", CFG_PATH);
         notify_once_boot("notoken", "No Discord token - edit config.json");
+        lock_release();
         log_close();
         return 1;
     }
@@ -521,13 +543,19 @@ int daemon_run(void){
     unsigned n_posts = 0, n_reconnects = 0;
     int64_t last_health = 0;
     for(;;){ /* outer: connect cycles with backoff on failure */
-        if(s_stop) break;
+        if(stop_if_config_disabled()) break;
         /* re-read config every cycle so token edits land without a reboot.
          * On parse failure keep s_sess.last-good config instead of stale defaults. */
         {
             cfg_t next = g_cfg;
             int config_lock = cfg_lock(CFG_PATH);
             if(config_lock >= 0 && cfg_load(CFG_PATH, &next) == 0){
+                if(!next.enabled){
+                    cfg_unlock(config_lock);
+                    log_msg("disabled in config; stopping presence");
+                    daemon_request_stop();
+                    break;
+                }
                 auth_rotation_action_t rotation_action =
                     auth_rotation_disk_action(&s_token_rotation, next.token);
                 if(rotation_action == AUTH_ROTATION_APPLY){
@@ -701,7 +729,7 @@ int daemon_run(void){
         int64_t last_alive = 0;
         /* re-post after every (re)connect so Discord never sticks on stale */
         int need_post = s_sess.active && s_sess.last[0];
-        while(!s_stop){ /* inner: live session, serviced every second */
+        while(!stop_if_config_disabled()){ /* inner: live session, serviced every second */
             /* Poll every tick, not every detect poll: STOP must land within a
              * second even while a title is being resolved. */
             int64_t now = orbis_mono_s();
@@ -807,6 +835,7 @@ int daemon_run(void){
                      * homebrew. Home is the exception: nothing is underneath
                      * there, so a closed game must be cleared rather than held,
                      * otherwise the tile would linger forever. */
+                    if(stop_if_config_disabled()) break;
                     const char *cur_tid_now = detect_last_titleid();
                     int gate_idle    = g_cfg.show_idle    == 0;
                     int gate_media   = (g_cfg.show_media   == 0) &&
@@ -872,8 +901,10 @@ int daemon_run(void){
                          * the clear path already banked ended sessions.) */
                         if(s_sess.active && s_sess.sess_tid[0] &&
                            strcmp(cur_tid,s_sess.sess_tid)!=0)
-                            ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
+                            ledger_append(s_sess.sess_tid, s_sess.last,
+                                          daemon_sess_take_segment(&s_sess, now));
                         s_sess.active = 1;
+                        daemon_sess_begin_segment(&s_sess, now);
                         strncpy(s_sess.sess_tid, cur_tid, sizeof s_sess.sess_tid-1);
                         strncpy(s_sess.last, name, sizeof s_sess.last-1);
                         s_sess.last[sizeof s_sess.last-1] = 0;
@@ -942,7 +973,8 @@ int daemon_run(void){
                         discord_clear_presence(&s_dc);
                         log_msg("presence cleared");
                         pres_set(&s_sess.pres, PS_NONE);
-                        ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
+                        ledger_append(s_sess.sess_tid, s_sess.last,
+                                          daemon_sess_take_segment(&s_sess, now));
                         strncpy(s_sess.prev_tid, s_sess.sess_tid, sizeof s_sess.prev_tid-1);
                         s_sess.prev_started = s_sess.started;
                         s_sess.prev_end = now;
@@ -1015,6 +1047,7 @@ int daemon_run(void){
     /* Session file already reflects the live session (saved on every
      * transition), so shutdown is: clear presence (above), release the
      * lock so a successor starts immediately, close the log. */
+    if(s_stop) health_mark_clean();
     lock_release();
     memset(g_cfg.token, 0, sizeof g_cfg.token);
     memset(g_cfg.qos_token, 0, sizeof g_cfg.qos_token);

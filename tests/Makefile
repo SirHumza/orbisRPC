@@ -4,7 +4,7 @@ CC ?= cc
 CFLAGS += -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Wall -Wextra -Werror -DHEALTH_TESTABLE -I../orbisrpc -I../third_party/mbedtls/include -I$(SQLITE_DIR)
 
 HDRS := $(wildcard ../orbisrpc/*.h)
-SAFETY := gateway_safety auth_rotation installer_safety ws_safety
+SAFETY := gateway_safety auth_rotation installer_safety ws_safety lock_census
 SAFETY_BINS = $(addprefix $(OBJDIR)/,$(SAFETY))
 ASAN_SAFETY_BINS = $(addprefix $(ASAN_OBJDIR)/,$(SAFETY))
 
@@ -132,3 +132,11 @@ $(OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/ws_env.c ../o
 	$(CC) $(CFLAGS) -Wno-unused-variable -o $@ $<
 $(ASAN_OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c $(HDRS) | $(ASAN_OBJDIR)
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -Wno-unused-variable -o $@ $<
+
+# Host stub of the daemon-world sysctl call. No filesystem lock is exercised.
+LOCK_CENSUS_SRCS := ../orbisrpc/lock.c ../orbisrpc/procwalk.c ../orbisrpc/procwalk.h fixtures/lock-census/sys/sysctl.h
+LOCK_CENSUS_FLAGS := -DORBISRPC_SDK_PAYLOAD -Ifixtures/lock-census
+$(OBJDIR)/lock_census: test_lock_census.c $(LOCK_CENSUS_SRCS) | $(OBJDIR)
+	$(CC) $(CFLAGS) $(LOCK_CENSUS_FLAGS) -o $@ $< ../orbisrpc/procwalk.c
+$(ASAN_OBJDIR)/lock_census: test_lock_census.c $(LOCK_CENSUS_SRCS) | $(ASAN_OBJDIR)
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(LOCK_CENSUS_FLAGS) -o $@ $< ../orbisrpc/procwalk.c
