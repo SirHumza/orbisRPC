@@ -185,7 +185,7 @@ static int retro_fetch_scan(const char *path, const char *pat,
         if(e){
             size_t body = (size_t)(e - win) + 4;
             if(strncmp(win, "HTTP/1.1 200", 12) != 0 &&
-               strncmp(win, "HTTP/2 200", 11) != 0){
+               strncmp(win, "HTTP/2 200", 10) != 0){
                 log_msg("retro: %s -> HTTP %d", path,
                         atoi(win + 9) ? atoi(win + 9) : 0);
                 rc = -1;

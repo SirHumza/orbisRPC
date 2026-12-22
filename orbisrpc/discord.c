@@ -171,6 +171,16 @@ static int close_status_payload(const char *buf, int len, unsigned *code){
                                   code);
 }
 
+int discord_close_code_rc(unsigned code){
+    if(code == 4004) return -2;
+    /* 4010 invalid shard, 4011 sharding required, 4012 invalid API version,
+     * 4013 invalid intent(s), 4014 disallowed intent(s): permanent. */
+    if(code >= 4010 && code <= 4014) return -5;
+    if(code == 4008) return -4; /* rate limited: back off before retry */
+    /* 4000-4003/4005/4007/4009 and normal closures: reconnect fresh. */
+    return -1;
+}
+
 /* Session identifiers a real desktop client generates: a random UUID v4
  * per process launch (client_launch_id) and a persisted per-install UUID
  * (installation_id). */
@@ -451,7 +461,7 @@ int discord_connect(discord_t *d, const char *token,
             }
             log_msg("gateway closed during auth: %u",code);
             ws_close(&d->ws); d->connected=0;
-            return code==4004 ? -2 : -1;
+            return discord_close_code_rc(code);
         }
         if(op==9){
             if(ws_pong(&d->ws, (const unsigned char *)buf, (size_t)nr) < 0){
@@ -516,7 +526,7 @@ int discord_connect(discord_t *d, const char *token,
                     if(close_status_payload(buf, dr, &code))
                         log_msg("gateway closed during READY drain: %u", code);
                     ws_close(&d->ws); d->connected=0;
-                    return code == 4004 ? -2 : -1;
+                    return discord_close_code_rc(code);
                 }
                 if(dr > 0 && dop == 9){
                     /* PING during the drain still needs an immediate PONG. */
@@ -634,7 +644,7 @@ static int presence_send(discord_t *d, const char *json, size_t len){
         d->pending_presence[len] = 0;
         d->pending_presence_len = len;
         log_dbg("presence coalesced by gateway rate limit");
-        return 0;
+        return 1;
     }
     if(ws_send_text(&d->ws, json, len) < 0) return -1;
     presence_mark_sent(d, orbis_mono_s());
@@ -692,13 +702,10 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
     if(!act) return NULL;
     jl_obj_set(act,"name",jl_new_string(name?name:""));
     {
-        /* Media apps (Netflix/YouTube/...) post Watching/Listening. */
-        int atype = 0;
-        if(title_id && title_id[0]){
-            atype = detect_media_type(title_id);
-            if(atype != 0 && atype != 2 && atype != 3) atype = 0;
-        }
-        jl_obj_set(act,"type",jl_new_int(atype)); /* 0 Playing */
+        /* Media apps (Netflix/YouTube/...) post Watching/Listening;
+         * everything else is type 0 (Playing). */
+        int atype = (title_id && title_id[0]) ? detect_media_type(title_id) : 0;
+        jl_obj_set(act,"type",jl_new_int(atype));
     }
     /* Console platform header: Discord renders "Playing on PlayStation"
      * with the PS icon from this field (same mechanism XeCord uses with
@@ -710,10 +717,6 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
      * firmware version belongs in `state`, alongside the timer. */
     if(details&&details[0]) jl_obj_set(act,"details",jl_new_string(details));
     if(state&&state[0]) jl_obj_set(act,"state",jl_new_string(state));
-    /* details intentionally mirrors the human-readable name, never the raw
-     * title ID: sending the ID here renders it as a second line under the
-     * game name (and twice when the name itself fell back to the ID).
-     * title_id is still used for media-type lookup and artwork below. */
     if(started_epoch>0){
         /* Seconds since epoch -> milliseconds; an already-millisecond value
          * is accepted as-is. Never emit an empty timestamps object. */
@@ -736,12 +739,11 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
             log_msg("art: no application_id or art_base_url; presence sends without artwork"); }
     }
     /* Artwork (verified on hardware 2026-09-23): raw https URLs and
-     * dangling keys drop the whole activity. Two working forms, tried in
-     * order: (1) mp: proxy resolved via external-assets for the URL we
-     * have (Sony CDN or art_base_url pack); (2) uploaded asset key. */
-    /* "settings" is idle artwork too: Settings shows the same large
-     * image as home. Without this the branch fell through and the
-     * activity was sent with no assets at all. */
+     * dangling asset keys drop the whole activity. A cover URL is first
+     * resolved to an mp: external-asset proxy (Sony CDN or art_base_url
+     * pack); if that POST fails the cover is omitted entirely. A bare
+     * uploaded asset key is sent as-is. "settings"/"browser" use idle art
+     * too, same as home. */
     int idle_art = title_id && title_id[0] &&
                    (!strcmp(title_id,"home") || !strcmp(title_id,"settings") ||
                     !strcmp(title_id,"browser"));
@@ -963,7 +965,7 @@ int discord_tick(discord_t *d){
             }
             log_msg("gateway closed: code=%u",code);
             d->connected=0;
-            return code==4004 ? -2 : -1;
+            return discord_close_code_rc(code);
         }
         if(op==9){
             if(ws_pong(&d->ws, (const unsigned char *)buf, (size_t)nr) < 0){

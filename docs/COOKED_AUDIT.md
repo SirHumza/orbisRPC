@@ -61,6 +61,21 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
   source lists updated; e2e gates updated for caps 1734653 / v9 / rotation
   persistence / qos echo / installation id / REST v9.
 
+- **Gateway loop hardening (follow-up batch)**: `discord_close_code_rc()`
+  classifies closes (4004 park, 4008 >=60 s backoff, 4010-4014 permanent
+  stop with daemon exit 1 via `gw_fatal`, others reconnect); presence
+  returns 0 sent / 1 queued (latest-wins, flushed from `discord_tick`) / -1
+  error, callers treat `>= 0` as accepted and retry a failed clear;
+  `config_lock.h` uses bounded `F_SETLK` polling (~2 s) instead of blocking
+  `F_SETLKW`; `timesync.c` uses numeric NTP endpoints (no `getaddrinfo`)
+  with 2 s socket timeouts; `jsonlite.c` combines surrogate pairs and rejects
+  malformed number tokens; `detect.c` name chain is config -> cache ->
+  index/custom in both resolvers; `custom.c`/`retro.c` HTTP/2 check compares
+  the right length; `ws.c` closes with 1000 and clears `rotated_qos`; stale
+  `discord.h`/`discord.c`/`ws.h` comments corrected. Tests:
+  `test_close_code_classification`, coalescing latest-wins, jsonlite
+  surrogate/number cases.
+
 Still open:
 
 - Live verification of #55/#56 (no 4004 after rotation, REST 200,
@@ -83,19 +98,19 @@ Still open:
 - `orbisrpc/ws_env.c:42` vs `:98` vs `orbisrpc/discord.c:76` — Three hand-rolled JSON lexers with three depth conventions; only `d.auth_token` (depth 2) is capturable. — **OPEN**
 - `orbisrpc/ws_env.c:128` — 1-byte out-of-bounds write in the escape path (`out[o++] = ...` twice under a single `o + 1 < out_cap` guard, then `out[o] = 0`). — **OPEN**
 - `orbisrpc/ws.c:463` — Oversized fragmented frames are rejected with `-2` before `ws_frag_feed`; the discarding arm in `orbisrpc/ws_frag.c:30-33` is dead; two overlapping discard machines. — **OPEN**
-- `orbisrpc/ws.h:22`, `orbisrpc/ws.h:12` — `WS_RBUF_MAX` (32 MB) is unreachable; max buffered frame is 65546 B so rbuf caps at 128 KB; comment claiming rbuf stays at MIN is false (`WS_RBUF_MIN == WS_BODY_MAX == 65536`). — **OPEN**
+- `orbisrpc/ws.h:22`, `orbisrpc/ws.h:12` — `WS_RBUF_MAX` (32 MB) is unreachable; max buffered frame is 65546 B so rbuf caps at 128 KB; comment claiming rbuf stays at MIN is false (`WS_RBUF_MIN == WS_BODY_MAX == 65536`). — **FIXED**
 - `orbisrpc/discord.c:157` — `nr == -3` is retried with a bare `continue` skipping the deadline and `usleep` → busy-spin; the "no READY after identify (timeout)" path can never fire. — **OPEN**
 - `orbisrpc/discord.c:351-397` vs `orbisrpc/discord.c:775-833` — Auth frame loop duplicates `discord_tick`; connect ignores op7/op9, tick handles them; close payloads differ. — **OPEN**
 - `orbisrpc/discord.c:184` — `make_uuid` ignores short reads; a 0-byte urandom read yields an all-zero UUID for both `client_launch_id` and `launch_signature`. — **OPEN**
 - `orbisrpc/discord.c:555-561` — `started_epoch >= 1e11` emits `"timestamps":{}` (empty object). — **OPEN**
-- `orbisrpc/discord.h:32-33` vs `orbisrpc/discord.c:628-659` — Header promises `large_image = "<base><lower titleId>.png"`; code requires `application_id` and sends only `mp:` or a bare asset key. — **OPEN**
+- `orbisrpc/discord.h:32-33` vs `orbisrpc/discord.c:628-659` — Header promises `large_image = "<base><lower titleId>.png"`; code requires `application_id` and sends only `mp:` or a bare asset key. — **FIXED**
 - `orbisrpc/discord.c:216-218` — Comment claims capability 1734653 includes AUTH_TOKEN_REFRESH "consumed by auth-rotation path", but nothing re-IDENTIFYs with a rotated token. — **OPEN**
 - `orbisrpc/ws_skip.c:19`, `orbisrpc/ws.h:58` — 33 lines plus two contradictory doc blocks for `skip_left`; the sole production call passes 0. — **OPEN**
-- `orbisrpc/ws.c:292`, `orbisrpc/discord.c:766` — Presence >16 KB is refused by `ws_send_text` → `presence_send` returns -1 → reconnect loop; `orbisrpc/ws.c:635` closes with empty payload (code 1005) every session. — **OPEN**
+- `orbisrpc/ws.c:292`, `orbisrpc/discord.c:766` — `ws.c` now sends CLOSE code 1000 instead of an empty payload (1005). A >16 KB presence is still refused by `ws_send_text` → -1; title/URL fields are capped far below that, so it is theoretical. — **PARTIAL**
 - `orbisrpc/discord.c:263-273` — Heartbeat op1 `d` is an object `{"seq":N,"qos":{...}}`; gateway expects `seq` as integer or null. — **OPEN**
 - `orbisrpc/discord.c:252` — IDENTIFY presence sends `"status":"unknown"`, not a Discord status (online/idle/dnd/offline); op3 builders send `"online"`. — **OPEN**
 - `orbisrpc/discord.c:257-258` — `qos_token` injected into IDENTIFY and persisted plaintext in config (`orbisrpc/daemon.c:213`); 76 refs across 9 files. — **OPEN**
-- `orbisrpc/discord.c:364`, `orbisrpc/discord.c:791` — Only close 4004 is fatal; 4001/4003/4005/4010-4014 return -1 so the daemon hot-loops re-IDENTIFY. — **OPEN**
+- `orbisrpc/discord.c:364`, `orbisrpc/discord.c:791` — Only close 4004 is fatal; 4001/4003/4005/4010-4014 return -1 so the daemon hot-loops re-IDENTIFY. — **FIXED**
 - **ROOT CAUSE (CORRECTED 2026-12-22) — `orbisrpc/discord.c`** — the user token is mutable. Official desktop IDENTIFY uses capabilities `1734653` on gateway v9; READY may return a replacement `auth_token` and a `qos_token`, and the client must persist the replacement and echo wrapped QoS. The earlier `16125`/bit-8-off theory was disproven by live tests. Fixed in `890b21d` (caps 1734653, v9, READY drain, rotation persistence, qos wrap/echo). — **FIXED** (host-tested; live verification pending)
 
 ## 2. Presence / art
@@ -110,7 +125,7 @@ Still open:
 - `orbisrpc/discord.c:536-537` — Dead media branch (`detect_media_type` returns only 0 or 3). — **OPEN**
 - `orbisrpc/discord.c:551-554` — Stale comment says `details` mirrors `name`; code sends the `details` param. — **OPEN**
 - `orbisrpc/discord.c:564-569` — Dead diagnostic `warn` (requires `application_id` empty AND `art_base_url`/`art_url` empty; defaults are non-empty). — **OPEN**
-- `orbisrpc/discord.c:468-476` — Rate-limit coalescing returns 0; caller logs "presence: X" and marks posted though nothing was sent; a single pending slot discards intermediate states. — **OPEN**
+- `orbisrpc/discord.c:468-476` — Rate-limit coalescing returns 0; caller logs "presence: X" and marks posted though nothing was sent; a single pending slot discards intermediate states. — **FIXED**
 
 ## 3. Daemon / support modules
 
@@ -125,8 +140,8 @@ Still open:
 - `orbisrpc/daemon.c:374-381`, `:930`, `:944`, `:966`, `:986` — `pres_state_t` machine is write-only; gating is three unrelated booleans = 4 parallel state flags. — **OPEN**
 - `orbisrpc/daemon.c:201-240`, `:242-298`, `:531-568` — Three near-identical copies of lock/load/compare/save rotation lineage (~160 lines) + duplicate `auth_rotation_matches` vs `auth_rotation_disk_action`. — **OPEN**
 - `orbisrpc/daemon.c:987-988` — Dead condition `if(sleep_stop(...)) break; break;`. — **OPEN**
-- `orbisrpc/config_lock.h:23` — `F_SETLKW` blocking with no timeout, entered from the 1 s gateway tick; an external holder freezes heartbeats indefinitely. — **OPEN**
-- `orbisrpc/timesync.c:47-48` — 3 s `SO_RCVTIMEO`/`SO_SNDTIMEO` + unbounded `getaddrinfo` inside loop; header's "never stall heartbeats" is false. — **OPEN**
+- `orbisrpc/config_lock.h:23` — `F_SETLKW` blocking with no timeout, entered from the 1 s gateway tick; an external holder freezes heartbeats indefinitely. — **FIXED**
+- `orbisrpc/timesync.c:47-48` — 3 s `SO_RCVTIMEO`/`SO_SNDTIMEO` + unbounded `getaddrinfo` inside loop; header's "never stall heartbeats" is false. — **FIXED**
 - `orbisrpc/health.c:108-112` — 125 lines of marker/counter machinery guard a 4-line no-op; `daemon_run` normal exit (`:1018-1027`) never calls `health_mark_clean()` (only `!enabled` at `:441`), so sub-60 s boots are counted as a crash next boot. — **OPEN**
 - `orbisrpc/supervise.c:64-67`, `:82`, `:86-87` — `siglongjmp` out of SEGV/BUS/ILL/FPE handler leaves malloc/locks inconsistent then the hook does real I/O; `sigsetjmp` is only reached after `sigaction` is armed → early fault longjmps into uninitialized `s_jmp`. — **OPEN**
 
@@ -137,8 +152,8 @@ Still open:
 - `orbisrpc/retro.c:111-114` — Cross-entry field borrowing (name/cover scan the whole window, not NUL'd at `have`); an entry missing name/cover inherits the next/stale entry's. — **OPEN**
 - `orbisrpc/pkgzone.c:201-206` — 4-byte stack overwrite: `int blen` passed as `(size_t*)&blen` to `upd_parse_response`'s `size_t *out_len` (8-byte store). — **OPEN**
 - `orbisrpc/tmdb_crypto.c:133-143` — 1-byte stack overflow: guard `n + 8 <= sizeof up` passes but `memcpy(up + 8, src + 7, n + 1)` writes `n + 9`; and when `n + 8 > 256` `src` stays `http://`. — **OPEN**
-- `orbisrpc/retro.c:170-171` (+ `orbisrpc/custom.c:157-158`) — Dead HTTP/2 check: `strncmp(win, "HTTP/2 200", 11)` compares 11 bytes of a 10-char literal → never matches. — **OPEN**
-- `orbisrpc/detect.c:478` vs `:487-490`, `:586` — `games_cache` is consulted before `cfg_title` though the comment says hand-edited overrides win; `detect_name_for_title` uses the opposite order. — **OPEN**
+- `orbisrpc/retro.c:170-171` (+ `orbisrpc/custom.c:157-158`) — Dead HTTP/2 check: `strncmp(win, "HTTP/2 200", 11)` compares 11 bytes of a 10-char literal → never matches. — **FIXED**
+- `orbisrpc/detect.c:478` vs `:487-490`, `:586` — `games_cache` is consulted before `cfg_title` though the comment says hand-edited overrides win; `detect_name_for_title` uses the opposite order. — **FIXED**
 - `orbisrpc/detect.c:577-624` — Second divergent resolver (skips `gamecache_get`/`custom_resolve`, runs TMDB first even for retro ids). — **OPEN**
 - `orbisrpc/appdb.c:1-147` + `orbisrpc/sfo.c:1-67` — Dead in daemon (zero callers in `orbisrpc/`, only tests); `orbisrpc/detect.c:14` still advertises the app.db tier; `orbisrpc/appdb.c:24` is a third copy of the valid-tid rule. — **OPEN**
 - `orbisrpc/bigapp.c:36-41` — `app_id == -1` maps to `BIGAPP_NONE` (home) while other negatives map to `UNKNOWN`; a failed query is treated as game closed. — **OPEN**
@@ -146,7 +161,7 @@ Still open:
 - `orbisrpc/detect.c:54-56` — Unreachable code: `#ifndef ORBISRPC_SDK_PAYLOAD` nested inside `#ifdef ORBISRPC_SDK_PAYLOAD`; `orbisrpc/detect.c:451` `if(fg == 2)` is dead. — **OPEN**
 - `orbisrpc/gamecache.c:86-87` (+ `:14`, `:146`, `:229`, `:70-71`) — Per-entry budget 720 B vs escaped worst case ~1300 B → serialize returns NULL, nothing written; `s_loaded_from_file` is a dead flag; a future `at` makes now-when negative so the row never expires. — **OPEN**
 - `orbisrpc/tmdb.c:299-303` — Chained transports contradict the design note (22 s TLS then 10 s plain HTTP retry that the comment says is blocked). — **OPEN**
-- `orbisrpc/jsonstr.c:29-37` — Surrogate pairs not combined → emoji/astral titles become invalid UTF-8; `orbisrpc/pkgzone.c:77` checks `i + 4 < len` before `strncmp(..., "&nbsp;", 6)` → reads `src[i+5]` when `i + 5 == len`. — **OPEN**
+- `orbisrpc/jsonstr.c:29-37` — Surrogate pairs not combined → emoji/astral titles become invalid UTF-8; `orbisrpc/pkgzone.c:77` checks `i + 4 < len` before `strncmp(..., "&nbsp;", 6)` → reads `src[i+5]` when `i + 5 == len`. — **FIXED**
 
 ## 5. Config / JSON / TLS / updater / log
 

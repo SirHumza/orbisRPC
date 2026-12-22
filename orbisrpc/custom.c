@@ -196,7 +196,7 @@ static int custom_fetch_scan(const char *pat,
         if(body_at) break;
     }
     if(!body_at){ tls_free(t); return -1; }
-    if(strncmp(hdr, "HTTP/1.1 200", 12) != 0 && strncmp(hdr, "HTTP/2 200", 11) != 0){
+    if(strncmp(hdr, "HTTP/1.1 200", 12) != 0 && strncmp(hdr, "HTTP/2 200", 10) != 0){
         tls_free(t);
         return -1;
     }

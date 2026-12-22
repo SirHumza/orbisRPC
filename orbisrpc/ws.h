@@ -11,7 +11,8 @@
 #define WS_RBUF_MIN 65536          /* initial raw socket buffer (READY is big) */
 /* Grow limit. Now a backstop rather than the working size: any frame with a
  * payload larger than WS_BODY_MAX is envelope-extracted and never buffered,
- * so rbuf stays at WS_RBUF_MIN for a whole session.
+ * so rbuf only grows once to 128 KB (to hold a max-size WS_BODY_MAX frame
+ * plus its header) and never approaches this cap.
  *
  * History, kept because the reason is not obvious from the code: this was
  * 8 MB, raised to 32 MB on 2026-10-06 because a real account's READY
@@ -55,15 +56,12 @@ int ws_send_text(ws_t *w, const char *msg, size_t len);
 int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out);
 int ws_pong(ws_t *w, const unsigned char *payload, size_t len);
 int ws_close(ws_t *w);
-/* How many payload bytes remain to discard after an oversized frame's header
- * has been consumed. Saturates at 0 rather than wrapping when payload_here
- * already covers plen. Pure, so the host tests can pin it: the drain state
- * lives in the ws_t and a bad value is only visible on the console as a
- * desynced frame stream. */
-/* How many payload bytes the drain still has to discard. payload_here is the
- * count ALREADY REMOVED from rbuf, never the count sitting in it -- the drain
- * consumes buffered bytes too, so passing those here double-counts and leaves
- * the stream mid-frame (seen 2026-10-09). ws_recv_frame() removes none and
- * passes 0. Returns the value written. */
+/* How many payload bytes the drain still has to discard after an oversized
+ * frame's header has been consumed. payload_here is the count ALREADY
+ * REMOVED from rbuf, never the count sitting in it -- the drain consumes
+ * buffered bytes too, so passing those here double-counts and leaves the
+ * stream mid-frame (seen 2026-10-09). ws_recv_frame() removes none and
+ * passes 0. Saturates at 0 rather than wrapping; returns the value written.
+ * Pure, so host tests can pin it. */
 uint64_t ws_skip_plan(uint64_t plen, size_t payload_here, uint64_t *skip_left_out);
 #endif

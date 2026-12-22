@@ -12,8 +12,8 @@
 /* Try an SNTP exchange; on success stores offset and returns 0. -1 = keep
  * old offset (first boot without sync behaves like before). */
 int time_sync(void);
-/* Boot sweep: try all hosts (bounded, once per boot, before first
- * connect — never in the live loop). */
+/* Boot sweep: try all three numeric NTP endpoints (bounded by the
+ * 2 s socket timeout each, once per boot, before first connect). */
 int time_sync_all(void);
 /* Corrected wall clock for Discord epoch stamps. */
 int64_t time_fixed(void);

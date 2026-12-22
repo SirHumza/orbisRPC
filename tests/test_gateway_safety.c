@@ -580,6 +580,45 @@ static void test_out_of_range_hello_heartbeat_interval_uses_default(void){
     discord_clear_credentials(&d);
 }
 
+static int tick_close_code(unsigned code){
+    unsigned char payload[2] = {
+        (unsigned char)(code >> 8), (unsigned char)(code & 0xff)
+    };
+    discord_t d;
+    memset(&d, 0, sizeof d);
+    d.connected = 1;
+    d.hb_interval_ms = 5000;
+    d.last_heartbeat = fake_now;
+    d.last_ack = fake_now;
+    d.sent_hb = 1;
+    scripted_recv = 1;
+    scripted_result = 2;
+    scripted_opcode = 8;
+    scripted_fin = 1;
+    scripted_payload = (const char *)payload;
+    int rc = discord_tick(&d);
+    assert(!d.connected);
+    return rc;
+}
+
+static void test_close_code_classification(void){
+    assert(discord_close_code_rc(4004) == -2);
+    assert(discord_close_code_rc(4008) == -4);
+    for(unsigned c = 4010; c <= 4014; c++)
+        assert(discord_close_code_rc(c) == -5);
+    const unsigned transient[] = {1000, 4000, 4001, 4002, 4003, 4005, 4007, 4009};
+    for(size_t i = 0; i < sizeof transient / sizeof transient[0]; i++)
+        assert(discord_close_code_rc(transient[i]) == -1);
+
+    assert(tick_close_code(4004) == -2);
+    assert(tick_close_code(4008) == -4);
+    assert(tick_close_code(4013) == -5);
+    assert(tick_close_code(4014) == -5);
+    assert(tick_close_code(4001) == -1);
+    assert(tick_close_code(4003) == -1);
+    assert(tick_close_code(4005) == -1);
+}
+
 static void test_empty_close_frame_disconnects_immediately(void){
     discord_t d;
     memset(&d, 0, sizeof d);
@@ -824,6 +863,7 @@ int main(void){
     test_unrelated_dispatch_does_not_ack_heartbeat();
     test_server_heartbeat_request_is_answered_immediately();
     test_out_of_range_hello_heartbeat_interval_uses_default();
+    test_close_code_classification();
     test_empty_close_frame_disconnects_immediately();
     test_invalid_close_payload_disconnects();
     test_empty_ping_is_answered();

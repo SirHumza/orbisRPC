@@ -41,6 +41,13 @@ typedef struct {
  * persisted per-install UUID, or NULL to generate an ephemeral one. */
 int discord_connect(discord_t *d, const char *token,
                     const char *qos_derived, const char *installation_id);
+/* Close-frame classification (pure, host-testable):
+ *   -2  close 4004 auth failed -> park until the configured token changes
+ *   -4  close 4008 rate limited -> reconnect after a longer backoff
+ *   -5  close 4010-4014 invalid shard / sharding / API version / intents
+ *       -> permanent config/protocol error, stop retrying
+ *   -1  transient / session close -> fresh IDENTIFY with normal backoff */
+int discord_close_code_rc(unsigned code);
 /* Pure Identify payload builder, exposed for host regression tests.
  * discord_build_identify(token) omits qos_token and generates an
  * installation id; _ex emits qos_token only when non-empty. */
@@ -58,12 +65,14 @@ const char *discord_launch_id(void);
 const char *discord_installation_id(void);
 void discord_make_uuid(char out[37]);
 jl_val_t *discord_build_heartbeat(int seq);
-/* Same + titleId asset key: when application_id is set, sends
- * assets { large_image: "<lower titleId>", large_text: "<name>" } so the
- * game icon shows once uploaded under that name in the Discord app.
- * When art_base_url is set instead, large_image becomes
- * "<base><lower titleId>.png" (external URL assets, no uploads needed).
- * `details` is the second visible line; NULL or "" omits it. */
+/* Send an op 3 presence update. `details`/`state` are the second/third
+ * visible lines (NULL or "" omits each). Artwork: with application_id set,
+ * the cover URL (art_url or art_base_url + "<lower titleId>.png") is
+ * resolved to an mp: external-asset URL; a failed POST omits the cover
+ * rather than sending a dangling key. A bare asset key is sent as-is.
+ * Return: 0 sent now; 1 accepted and queued because the gateway rate window
+ * is closed (the latest queued state replaces any older pending state and
+ * flushes from discord_tick); -1 error. */
 int discord_set_presence_ex(discord_t *d, const char *state, const char *name,
                           const char *details,
                           const char *asset_idle, const char *asset_playing,
@@ -80,7 +89,10 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
                          const char *small_art_url,
                          int64_t started_epoch, const char *token);
 int discord_clear_presence(discord_t *d);   /* clear activity, stay online */
-int discord_tick(discord_t *d);             /* 0 ok; -1 drop/reconnect; -2 auth-fatal; -3 invalid session (retry promptly) */
+/* 0 ok; -1 drop/reconnect; -2 auth-fatal (4004); -3 invalid session
+ * (retry promptly); -4 rate limited (4008, long backoff); -5 permanent
+ * protocol/config rejection (4010-4014, stop retrying). */
+int discord_tick(discord_t *d);
 /* Copy and consume a gateway-provided token rotation, if one was observed.
  * Returns 1 when copied, 0 when none is pending, -1 if the output is too small. */
 int discord_take_rotated_token(discord_t *d, char *out, size_t cap);

@@ -37,9 +37,16 @@ int detect_media_type(const char *t){
 int ws_connect(ws_t *w, const char *h, int p, const char *r, const char *k){
     (void)w; (void)h; (void)p; (void)r; (void)k; return -1;
 }
+char test_ws_last_send[4096];
 int ws_send_text(ws_t *w, const char *m, size_t n){
     extern int test_ws_send_ok, test_ws_send_calls;
-    (void)w; (void)m; test_ws_send_calls++;
+    extern char test_ws_last_send[];
+    (void)w; test_ws_send_calls++;
+    if(m && n){
+        size_t c = n < sizeof test_ws_last_send - 1 ? n : sizeof test_ws_last_send - 1;
+        memcpy(test_ws_last_send, m, c);
+        test_ws_last_send[c] = 0;
+    }
     return test_ws_send_ok ? (int)n : -1;
 }
 int ws_recv_frame(ws_t *w, char *b, size_t c, int *o, int *f){
@@ -109,6 +116,24 @@ static void test_json(void) {
     assert(jl_parse("{} trailing", 11) == NULL);
     assert(jl_parse("[1,]", 4) == NULL);
     assert(jl_parse("\"unterminated", 13) == NULL);
+
+    /* jsonlite combines surrogate pairs into one 4-byte UTF-8 code point
+     * and rejects malformed number tokens instead of silently truncating. */
+    {
+        const char emoji[] = "{\"n\":\"\\ud83d\\ude00\"}";
+        jl_val_t *e = jl_parse(emoji, strlen(emoji));
+        const jl_val_t *ev = e ? jl_obj_get(e, "n") : NULL;
+        assert(ev && ev->type == JL_STRING && ev->strlen == 4);
+        assert((unsigned char)ev->str[0] == 0xF0 &&
+               (unsigned char)ev->str[1] == 0x9F &&
+               (unsigned char)ev->str[2] == 0x98 &&
+               (unsigned char)ev->str[3] == 0x80);
+        jl_free(e);
+        const char badnum[] = "{\"n\":1-2}";
+        assert(jl_parse(badnum, sizeof(badnum) - 1) == NULL);
+        const char badnum2[] = "{\"n\":12abc}";
+        assert(jl_parse(badnum2, sizeof(badnum2) - 1) == NULL);
+    }
 }
 
 static void test_gateway_op_spoof(void) {
@@ -1172,13 +1197,22 @@ static void test_discord_presence_coalescing(void){
     test_ws_send_ok = 1;
     test_ws_recv_idle = 1;
     test_ws_send_calls = 0;
-    for(int i = 0; i < 6; i++) assert(discord_clear_presence(&d) == 0);
+    for(int i = 0; i < 5; i++) assert(discord_clear_presence(&d) == 0);
+    /* 6th falls outside the 5-per-20s window: accepted but queued (1). */
+    assert(discord_clear_presence(&d) == 1);
     assert(test_ws_send_calls == 5);
     assert(d.pending_presence_len > 0);
+    /* A newer state supersedes the queued one (latest wins). */
+    assert(discord_set_presence_ex(&d, "On PS4", "Game", NULL,
+        NULL, NULL, "CUSA00265", NULL, NULL, NULL, NULL, 0) == 1);
+    assert(d.pending_presence_len > 0);
+    assert(strstr(d.pending_presence, "\"name\":\"Game\"") != NULL);
+    assert(strstr(d.pending_presence, "\"activities\":[]") == NULL);
     for(size_t i = 0; i < 5; i++) d.presence_sent_at[i] = now - 21;
     assert(discord_tick(&d) == 0);
     assert(test_ws_send_calls == 6);
     assert(d.pending_presence_len == 0);
+    assert(strstr(test_ws_last_send, "\"name\":\"Game\"") != NULL);
     test_ws_send_ok = 0;
     test_ws_recv_idle = 0;
 }

@@ -20,12 +20,20 @@ static inline int config_lock_acquire(const char *path){
     memset(&lock, 0, sizeof lock);
     lock.l_type = F_WRLCK;
     lock.l_whence = SEEK_SET;
-    while(fcntl(fd, F_SETLKW, &lock) < 0){
-        if(errno == EINTR) continue;
-        close(fd);
-        return -1;
+    /* Bounded acquisition: the daemon takes this lock from its 1-second
+     * gateway loop, so a blocking F_SETLKW against a stuck external holder
+     * would freeze heartbeats/presence. Poll non-blocking for up to ~2 s
+     * and fail soft (callers keep last-good config / defaults). */
+    for(int attempt = 0; attempt < 100; attempt++){
+        if(fcntl(fd, F_SETLK, &lock) == 0) return fd;
+        if(errno != EACCES && errno != EAGAIN && errno != EINTR){
+            close(fd);
+            return -1;
+        }
+        usleep(20000);
     }
-    return fd;
+    close(fd);
+    return -1;
 }
 
 static inline void config_lock_release(int fd){

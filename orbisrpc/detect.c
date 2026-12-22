@@ -50,10 +50,6 @@
 #include <sys/sysctl.h>
 #include <sys/mman.h>
 
-#ifndef ORBISRPC_SDK_PAYLOAD
-static int is_title_prefix(const char *n);
-#endif
-
 /* --- payload-build foreground, identity and screen --------------------
  * Everything below asks the OS a direct question. None of it reads a struct
  * offset, scans a directory for the "newest" title, or infers activity from
@@ -420,7 +416,7 @@ static long scan_recent_titleid(char *out, size_t cap){
 
 /* Single title-name resolution chain shared by detect_current_game() and
  * detect_name_for_title():
- *   games_cache.json -> config titles -> class index (retro / pkgzone / TMDB)
+ *   config titles -> games_cache.json -> class index (retro / pkgzone / TMDB)
  *   -> community custom.json list.
  * Each class of title id has exactly one index that knows it; only the
  * final custom list is tried for anything still unresolved.
@@ -430,6 +426,13 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
     if(src_out) *src_out = "tmdb";
     char art[CUSTOM_MAX_URL] = "";
     char cc_art[256] = "";
+    /* A hand-edited config override wins over the learned cache, so an
+     * operator can always correct a stale or wrong cached name. */
+    if(cfg_title(&g_cfg, titleId, out_name, cap) == 0){
+        log_msg("name: %s via config", out_name);
+        if(src_out) *src_out = "config";
+        return 1;
+    }
     if(gamecache_get(titleId, out_name, cap, cc_art, sizeof cc_art)){
         if(cc_art[0]){
             strncpy(s_last_art, cc_art, sizeof s_last_art - 1);
@@ -438,11 +441,6 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
         log_msg("name: %s via games_cache%s", out_name,
                 cc_art[0] ? " (+art)" : " (no art)");
         if(src_out) *src_out = "cache";
-        return 1;
-    }
-    if(cfg_title(&g_cfg, titleId, out_name, cap) == 0){
-        log_msg("name: %s via config", out_name);
-        if(src_out) *src_out = "config";
         return 1;
     }
     int want_retro  = g_cfg.retro_enabled && retro_wants(titleId);
@@ -502,7 +500,7 @@ int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap
      *    1 a game -> carry on with the TITLEID the read gave us */
     int fg = read_big_app(titleId, sizeof titleId);
     if(fg < 0){ log_dbg("detect: big-app read uncertain"); return -2; }
-    if(fg == 2){
+    if(fg == BIGAPP_SYSTEM){
         /* Name the system app when we can: a media app id landing here is
          * the explanation for an unexpected "not playing" presence. */
         const char *last = detect_last_titleid();
@@ -517,7 +515,6 @@ int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap
     {
         int fg = detect_foreground_active();
         if(fg < 0) return -2;
-        if(fg == 2) return -3;
         if(!fg) return -1;
     }
     have_tid = (scan_recent_titleid(titleId,sizeof titleId)==0);

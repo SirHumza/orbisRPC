@@ -33,25 +33,24 @@ static int sntp_once(const char *host){
     memset(pkt, 0, sizeof pkt);
     pkt[0] = 0x1b; /* LI=0, VN=3, Mode=3 (client) */
 #ifdef ORBISRPC_SDK_PAYLOAD
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    {
-        char portbuf[8];
-        snprintf(portbuf, sizeof portbuf, "%d", NTP_PORT);
-        if(getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
-    }
+    /* Numeric IPv4 literals only: no getaddrinfo on the console, where a
+     * dead/stalled DNS resolver would block the calling gateway loop
+     * indefinitely. These addresses are stable anycast endpoints published
+     * by Google (216.239.35.0/4) and Cloudflare (162.159.200.1). */
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(NTP_PORT);
+    if(inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if(fd < 0){ freeaddrinfo(res); return -1; }
-    struct timeval tv = { 3, 0 };
+    if(fd < 0) return -1;
+    struct timeval tv = { 2, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     int ok = -1;
     /* Connect the UDP socket: recv() then only accepts the peer we
      * queried, instead of any spoofed datagram on the LAN. */
-    if(connect(fd, res->ai_addr, res->ai_addrlen) != 0){
-        freeaddrinfo(res);
+    if(connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0){
         close(fd);
         return -1;
     }
@@ -74,7 +73,6 @@ static int sntp_once(const char *host){
             }
         }
     }
-    freeaddrinfo(res);
     close(fd);
     return ok;
 #else
@@ -85,12 +83,11 @@ static int sntp_once(const char *host){
 
 int time_sync(void){
     static const char *hosts[] = {
-        "time.google.com", "pool.ntp.org", "time.cloudflare.com", NULL
+        "216.239.35.0", "162.159.200.1", "216.239.35.4"
     };
-    /* One host per call, rotating: a full 3-host sweep can stall ~20s+,
-     * which must never sit inside the 1s gateway loop (heartbeat
-     * starvation). Boot sweeps via time_sync_all(); hourly ticks call
-     * this (single ~6s-bounded attempt). */
+    /* One host per call, rotating: a full 3-host sweep can stall the
+     * gateway loop (heartbeat starvation). Boot sweeps via time_sync_all();
+     * hourly ticks call this (single <=~2s attempt, no DNS lookup). */
     static int next_host = 0;
     const char *h = hosts[next_host];
     next_host = (next_host + 1) % 3;

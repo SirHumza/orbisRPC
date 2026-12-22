@@ -577,7 +577,10 @@ int daemon_run(void){
     int64_t boot_mono = orbis_mono_s();
     unsigned n_posts = 0, n_reconnects = 0;
     int64_t last_health = 0;
-    for(;;){ /* outer: connect cycles with backoff on failure */
+    int exit_code = 0, gw_fatal = 0;
+    for(;;){ /* outer: connect cycles with backoff
+     * (gw_fatal breaks out after a permanent gateway rejection) */
+        if(gw_fatal){ exit_code = 1; break; }
         if(s_stop) break;
         /* re-read config every cycle so token edits land without a reboot.
          * On parse failure keep s_sess.last-good config instead of stale defaults. */
@@ -622,6 +625,15 @@ int daemon_run(void){
             if(sleep_stop(base_poll)) break;
             continue;
         }
+        if(rc == -5){
+            /* Permanent protocol/config rejection (close 4010-4014):
+             * retrying cannot fix an invalid shard/API version/intent set. */
+            discord_clear_credentials(&s_dc);
+            log_msg("FATAL: gateway rejected client configuration (close 4010-4014); stopping");
+            notify_throttled("gwfatal", "Discord rejected orbisRPC (protocol error)", 300);
+            gw_fatal = 1;
+            continue;
+        }
         if(rc != 0){
             /* READY can arrive (and rotate the credential) before a later
              * drain/heartbeat failure aborts the connect. Persist anything
@@ -630,12 +642,16 @@ int daemon_run(void){
             persist_gateway_credentials();
             discord_clear_credentials(&s_dc);
             int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
+            if(rc == -4 && wait < 60) wait = 60; /* 4008 rate limit */
             /* Throttled: the backoff already grows, so an unthrottled
              * notification here fires every 13s and then every minute. */
             notify_throttled("connect", "Cannot reach Discord - retrying", 300);
             connect_failed_since_ok = 1;
-            log_msg("gateway connect failed (attempt %d); retry in %ds",
-                    conn_fails, wait);
+            if(rc == -4)
+                log_msg("gateway rate limited (close 4008); retry in %ds", wait);
+            else
+                log_msg("gateway connect failed (attempt %d); retry in %ds",
+                        conn_fails, wait);
             if(sleep_stop(wait)) break;
             continue;
         }
@@ -848,8 +864,9 @@ int daemon_run(void){
                             g_cfg.asset_idle, NULL,
                             "settings", g_cfg.application_id, NULL,
                             large_art_url(), NULL, 0);
-                        if(pr == 0){
-                            log_msg("presence: settings");
+                        if(pr >= 0){
+                            log_msg(pr ? "presence: settings (queued)"
+                                       : "presence: settings");
                             s_settings_posted = 1;
                             n_posts++;
                         } else {
@@ -868,8 +885,9 @@ int daemon_run(void){
                             NULL, NULL,
                             "browser", g_cfg.application_id, NULL,
                             browser_art_url(), NULL, 0);
-                        if(pr == 0){
-                            log_msg("presence: browser");
+                        if(pr >= 0){
+                            log_msg(pr ? "presence: browser (queued)"
+                                       : "presence: browser");
                             s_browser_posted = 1;
                             n_posts++;
                         } else {
@@ -959,8 +977,9 @@ int daemon_run(void){
                             s_sess.sess_tid[0]?s_sess.sess_tid:NULL, g_cfg.application_id,
                             g_cfg.art_base_url, tart,
                             small_art_url(), s_sess.started);
-                        if(pr == 0){
-                            log_msg("presence: %s", s_sess.last);
+                        if(pr >= 0){
+                            if(pr) log_msg("presence: %s (queued)", s_sess.last);
+                            else   log_msg("presence: %s", s_sess.last);
                             pres_set(&s_sess.pres, PS_GAME);
                             n_posts++;
                             s_sess.active = 1; need_post = 0;
@@ -973,16 +992,22 @@ int daemon_run(void){
                     s_sess.cand_title[0] = 0;
                     s_sess.cand_hits = 0;
                     if(++s_sess.miss_hits >= 2){
-                        discord_clear_presence(&s_dc);
-                        log_msg("presence cleared");
-                        pres_set(&s_sess.pres, PS_NONE);
-                        ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
-                        strncpy(s_sess.prev_tid, s_sess.sess_tid, sizeof s_sess.prev_tid-1);
-                        s_sess.prev_started = s_sess.started;
-                        s_sess.prev_end = now;
-                        remove("/data/orbisRPC/session.json");
-                        s_sess.last[0]=0; s_sess.sess_tid[0]=0; s_sess.active=0; s_sess.started=0;
-                        s_sess.home_posted = 0;
+                        int cr = discord_clear_presence(&s_dc);
+                        if(cr < 0){
+                            /* Keep session state so the next poll retries. */
+                            log_msg("presence clear failed; will retry");
+                        } else {
+                            log_msg(cr ? "presence cleared (queued)"
+                                       : "presence cleared");
+                            pres_set(&s_sess.pres, PS_NONE);
+                            ledger_append(s_sess.sess_tid, s_sess.last, s_sess.started, time_fixed());
+                            strncpy(s_sess.prev_tid, s_sess.sess_tid, sizeof s_sess.prev_tid-1);
+                            s_sess.prev_started = s_sess.started;
+                            s_sess.prev_end = now;
+                            remove("/data/orbisRPC/session.json");
+                            s_sess.last[0]=0; s_sess.sess_tid[0]=0; s_sess.active=0; s_sess.started=0;
+                            s_sess.home_posted = 0;
+                        }
                     }
                 } else if(!gate_idle && !s_sess.home_posted && !scan_unknown){
                     /* Home screen support: no game running. Post a timerless
@@ -992,12 +1017,14 @@ int daemon_run(void){
                     firmware_state_line(hst, sizeof hst, "PlayStation 4", "home");
                     const char *state = hst[0] ? hst : NULL;
                     details_for_home(hdet, sizeof hdet);
-                    if(discord_set_presence_ex(&s_dc, state, "PlayStation 4",
+                    int hpr = discord_set_presence_ex(&s_dc, state,
+                        "PlayStation 4",
                         hdet,
                         g_cfg.asset_idle, NULL, "home",
                         g_cfg.application_id, g_cfg.art_base_url,
-                        large_art_url(), NULL, 0) == 0){
-                        log_msg("presence: home");
+                        large_art_url(), NULL, 0);
+                    if(hpr >= 0){
+                        log_msg(hpr ? "presence: home (queued)" : "presence: home");
                         pres_set(&s_sess.pres, PS_HOME);
                         n_posts++;
                         s_sess.home_posted = 1;
@@ -1029,10 +1056,22 @@ int daemon_run(void){
                 if(sleep_stop(wait)) break;
                 break;
             }
+            if(tr == -5){
+                log_msg("FATAL: gateway rejected client configuration mid-session (close 4010-4014); stopping");
+                notify_throttled("gwfatal", "Discord rejected orbisRPC (protocol error)", 300);
+                ws_close(&s_dc.ws);
+                pres_set(&s_sess.pres, PS_NONE);
+                gw_fatal = 1;
+                break;
+            }
             if(tr != 0){
                 int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
-                log_msg("gateway dropped (attempt %d); reconnecting in %ds",
-                        conn_fails, wait);
+                if(tr == -4 && wait < 60) wait = 60; /* 4008 rate limit */
+                if(tr == -4)
+                    log_msg("gateway rate limited (close 4008); reconnecting in %ds", wait);
+                else
+                    log_msg("gateway dropped (attempt %d); reconnecting in %ds",
+                            conn_fails, wait);
                 ws_close(&s_dc.ws);
                 pres_set(&s_sess.pres, PS_NONE);
                 if(sleep_stop(wait)) break;
@@ -1058,5 +1097,5 @@ int daemon_run(void){
     discord_clear_credentials(&s_dc);
     health_mark_clean();
     log_close();
-    return 0;
+    return exit_code;
 }

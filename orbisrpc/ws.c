@@ -285,6 +285,7 @@ fail:
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
     memset(w->rotated_token, 0, sizeof w->rotated_token);
+    memset(w->rotated_qos, 0, sizeof w->rotated_qos);
     memset(&w->env, 0, sizeof w->env);
     ws_frag_reset(&w->fragments);
     w->connected=0; w->tls=NULL; w->fd=-1; w->sock=-1;
@@ -639,7 +640,10 @@ int ws_close(ws_t *w){
         ws_frag_reset(&w->fragments);
         return 0;
     }
-    ws_send_control(w, 0x8, NULL, 0); /* best-effort masked CLOSE */
+    {
+        static const unsigned char close_ok[2] = { 0x03, 0xE8 }; /* 1000 */
+        ws_send_control(w, 0x8, close_ok, sizeof close_ok); /* best-effort masked CLOSE */
+    }
     tls_free((tls_ctx_t*)w->tls);     /* closes w->fd */
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
