@@ -82,6 +82,7 @@ check("art/mp-proxy", "art_resolve_mp" in disc)
 check("art/no-raw-urls", "mp:" in src("orbisrpc/art.c"))
 check("art/live-tmdb", "https_get_tmdb" in src("orbisrpc/tmdb.c"))
 check("art/no-baked-table", "art_table" not in src("orbisrpc/tmdb.c").lower())
+check("art/no-plain-http-tmdb-fallback", "http_get" not in src("orbisrpc/tmdb.c") and "TMDB_PORT" not in src("orbisrpc/tmdb.c"))
 # 8. home + rest handling
 check("home/presence", "presence: home" in d)
 check("shutdown/signals", "daemon_on_signal" in d and "lock_release" in d)
@@ -100,6 +101,8 @@ check("update/no-download-path", "updater_download" not in d and "updater_apply"
 check("update/redirect-host-refused", "refus" in upd.lower())
 # 9b. presence defaults, templates, token-rotation safety
 check("presence/official-psn-shape", 'presence_details_game[0] = 0' in src("orbisrpc/cfg.c") and 'show_firmware = 0' in src("orbisrpc/cfg.c") and 'Playing %name%' in src("orbisrpc/daemon.c"))
+check("presence/no-small-badge", 'small_image' not in disc)
+check("presence/reconcile-configurable", 'g_cfg.presence_reconcile_s' in d and '>= 900' not in d and 'presence_reconcile_s' in src("orbisrpc/cfg.h") and 'presence_reconcile_s' in src("orbisrpc/cfg.c"))
 check("presence/template-module", os.path.exists(os.path.join(ROOT, "orbisrpc", "template.c")))
 check("presence/platform-header", '"ps4"' in disc)
 check("presence/queued-is-accepted", "accepted and queued" in src("orbisrpc/discord.h") and 'pr >= 0' in d and 'hpr >= 0' in d)
@@ -129,6 +132,10 @@ if os.path.exists(elf):
           not any(n in ("libkernel.so", "libc.so") for n in needed),
           ",".join(needed))
 check("detect/unknown-holds", "scan_unknown" in d)
+check("homebrew/local-appmeta", os.path.exists(os.path.join(ROOT, "orbisrpc", "sfo.c")) and "sfo_appmeta_title" in src("orbisrpc/detect.c"))
+check("homebrew/shared-predicate", "return is_homebrew_id(title_id);" in src("orbisrpc/pkgzone.c"))
+check("ws/no-dead-skip-helper", not os.path.exists(os.path.join(ROOT, "orbisrpc", "ws_skip.c")))
+check("custom/issue37-ssbu", "SSBU00001" in src("config/custom.json"))
 # NOTE (e35c47b base): eboot fast-switch debounce and atime-identity signals
 # are not implemented in this tree, so there is nothing to contract-check.
 # Re-add these gates if the features land.

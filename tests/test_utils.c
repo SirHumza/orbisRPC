@@ -1,6 +1,7 @@
 #include "../orbisrpc/jsonlite.h"
 #include "../orbisrpc/b64.h"
 #include "../orbisrpc/tmdb_crypto.h"
+#include "../orbisrpc/sfo.h"
 #include "../orbisrpc/updater.h"
 #include "../orbisrpc/art.h"
 #include "../orbisrpc/health.h"
@@ -56,9 +57,8 @@ int ws_pong(ws_t *w, const unsigned char *payload, size_t len){
 }
 int ws_close(ws_t *w){ (void)w; return -1; }
 /* ws.c itself is not linked on the host (it owns a tls_ctx_t), so the pure
- * drain arithmetic comes in directly. Only ws_skip_plan is needed, and it is
- * real code compiled from the real source, not a copy. */
-#include "../orbisrpc/ws_skip.c"
+ * envelope/frame helpers come in directly from the real source. The drain
+ * state machine is covered whole by test_ws_safety. */
 #include "../orbisrpc/ws_env.c"
 #include "../orbisrpc/ws_frame.c"
 #include <mbedtls/ecdsa.h>
@@ -150,59 +150,7 @@ static void test_gateway_op_spoof(void) {
     jl_free(r2);
 }
 
-/* --- oversized-frame drain arithmetic ---------------------------------
- * A real account's READY measured 11.7 MB (four attempts, 11695449 /
- * 11694320 / 11694256 / 11706895), past the old 8 MB cap, so identify never
- * completed. The drain then left the socket mid-frame and the next parse
- * read JSON payload as a header (op=2 fin=0 plen=125 b1=0x22 -- a quote).
- * ws_skip_plan is the pure piece, so the silent failure modes are pinned
- * here instead of on the console. */
-static void test_ws_skip_plan(void) {
-    uint64_t left = 0xdeadbeef;
-
-    /* The real READY, header just eaten, nothing of the body buffered. */
-    ws_skip_plan(11695449, 0, &left);
-    assert(left == 11695449);
-
-    /* Part of the body already buffered: drain only the remainder. */
-    ws_skip_plan(11695449, 65536, &left);
-    assert(left == 11695449 - 65536);
-
-    /* Body fully buffered already -> nothing left to discard. This is the
-     * saturation case; the old bare subtraction underflowed to ~1.8e19 here
-     * and the drain never terminated. */
-    ws_skip_plan(1000, 1000, &left);
-    assert(left == 0);
-    /* More buffered than the header claimed: must still saturate, never wrap. */
-    ws_skip_plan(1000, 5000, &left);
-    assert(left == 0);
-    ws_skip_plan(100, (size_t)-1, &left);
-    assert(left == 0);
-
-    /* Draining to exactly zero must land on zero, not one byte over. */
-    ws_skip_plan(2048, 2047, &left);
-    assert(left == 1);
-    ws_skip_plan(2048, 2048, &left);
-    assert(left == 0);
-
-    /* The cap the console actually hits: 11.7 MB frame, 32 MB buffer. */
-    ws_skip_plan(11695449, 32768, &left);
-    assert(left == 11695449 - 32768);
-    /* A frame larger than even the raised cap still drains sanely. */
-    ws_skip_plan((uint64_t)64 * 1024 * 1024, 0, &left);
-    assert(left == (uint64_t)64 * 1024 * 1024);
-
-
-    /* NULL out-pointer must not crash. */
-    ws_skip_plan(1000, 10, NULL);
-
-    /* The cap must actually be above the measured READY, or every one of
-     * these scenarios returns to the console as a failed connect. */
-    assert(WS_RBUF_MAX > 11706895);
-}
-
-
- /* The envelope must be reportable BEFORE the body is fully drained.
+/* The envelope must be reportable BEFORE the body is fully drained.
  *
  * Console 2026-10-09: a 5.8 MB READY streamed correctly but took longer than
  * the 20 s identify deadline, so waiting for the whole frame produced
@@ -241,87 +189,7 @@ static void test_ws_env_early_report(void) {
     assert(!ws_env_complete(&e));
 
     assert(WS_BODY_MAX < 5836474);
-}
-
-static void test_ws_skip_plan_early(void) {
-    /* Re-assert the drain can continue after an early report: arming with 0
-     * leaves the full plen pending, which is what the background drain uses. */
-    uint64_t left = 0;
-    ws_skip_plan(5836474, 0, &left);
-    assert(left == 5836474);
-    /* And a drained frame reports nothing further rather than a lost frame. */
-    ws_skip_plan(0, 0, &left);
-    assert(left == 0);
-}
-
-/* Simulate ws_recv_frame's drain over a real-sized frame with a realistically
- * full buffer, and prove it consumes EXACTLY plen payload bytes.
- *
- * This is the regression test for the 2026-10-09 connect failure. ws.c passed
- * the already-buffered payload count into ws_skip_plan AND let the drain
- * consume those bytes again, so the drain stopped payload_here bytes early
- * and the next parse read mid-payload as a frame header (observed:
- * op=10 fin=0 plen=116 b1=0x3a b2=0x74 -- ':' and 't' out of READY's "d").
- * Asserting the helper alone could not catch it; the arithmetic has to be
- * replayed the way ws_recv_frame actually drives it. */
-static void test_ws_drain_length(void) {
-    const uint64_t plen = 5836474;      /* real READY from the 2026-10-09 log */
-    const size_t   rcap = 65536;        /* WS_BODY_MAX / WS_RBUF_MIN */
-    const size_t   hdr  = 10;           /* 64-bit length prefix */
-
-    /* ws_recv_frame arms the drain with no payload removed, then the drain
-     * loop consumes whatever is buffered before reading more. */
-    uint64_t skip_left = 0;
-    ws_skip_plan(plen, 0, &skip_left);
-    assert(skip_left == plen);
-
-    /* Model the buffer: first read fills it completely. */
-    size_t rlen = rcap;
-    uint64_t consumed = 0;
-    int rounds = 0;
-
-    while(skip_left > 0){
-        size_t take = (size_t)((skip_left < rlen) ? skip_left : rlen);
-        skip_left -= take;
-        consumed += take;
-        rlen -= take;                     /* compaction: rpos back to 0 */
-        if(rlen == 0){                    /* buffer emptied, read more */
-            size_t space = rcap;
-            size_t remaining = (size_t)((skip_left < space) ? skip_left : space);
-            rlen = remaining;
-            skip_left -= remaining;
-            consumed += remaining;
-        }
-        if(++rounds > 100000){ assert(0 && "drain did not terminate"); }
-    }
-
-    /* The whole point: exactly plen bytes consumed, so the next byte read is
-     * the next frame's header. */
-    assert(consumed == plen);
-    assert(rounds > 1);   /* it really did take many rounds */
-
-    /* Replay the buggy arming too: it lands short by exactly the buffered
-     * count, which is what desynced the stream. */
-    uint64_t buggy_skip = 0;
-    ws_skip_plan(plen, rcap - hdr, &buggy_skip);
-    assert(buggy_skip == plen - (rcap - hdr));
-    {
-        size_t rlen2 = rcap, rounds2 = 0;
-        uint64_t consumed2 = 0, sl = buggy_skip;
-        while(sl > 0){
-            size_t take = (size_t)((sl < rlen2) ? sl : rlen2);
-            sl -= take; consumed2 += take; rlen2 -= take;
-            if(rlen2 == 0){
-                size_t sp = rcap;
-                size_t rem = (size_t)((sl < sp) ? sl : sp);
-                rlen2 = rem; sl -= rem; consumed2 += rem;
-            }
-            if(++rounds2 > 100000) break;
-        }
-        /* Short by payload_here -> next parse starts inside the payload. */
-        assert(consumed2 == plen - (uint64_t)(rcap - hdr));
-        assert(consumed2 != plen);
-    }
+    assert(WS_RBUF_MAX > 11706895); /* must stay above the measured READY */
 }
 
 /* Replica of discord.c's top_val() depth-1 lookup. The rendered envelope is
@@ -680,6 +548,44 @@ static void test_json_hostile(void) {
     big[70] = 0;
     assert(jl_parse(big, 70) == NULL);
 }
+static void test_sfo(void) {
+    /* minimal synthetic param.sfo: header + 1 entry (TITLE="Terraria") */
+    unsigned char sfo[128];
+    char out[64];
+    memset(sfo, 0, sizeof sfo);
+    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
+    sfo[4]=0x01; sfo[5]=0x02;
+    sfo[8]=36; sfo[12]=48; sfo[16]=1;   /* keys@36 data@48 */
+    sfo[20]=0; sfo[21]=0; sfo[22]=0x04; sfo[23]=0; /* key_off=0 fmt=0x0004 */
+    sfo[24]=9; sfo[28]=16; sfo[32]=0;   /* len=9 max=16 data_off=0 */
+    memcpy(sfo+36, "TITLE", 6);
+    memcpy(sfo+48, "Terraria", 9);
+    assert(sfo_title(sfo, 64, out, sizeof out) == 0);
+    assert(strcmp(out, "Terraria") == 0);
+    /* malformed: bad magic, truncated, insane count, OOB offsets */
+    unsigned char bad[64];
+    memset(bad, 0, sizeof bad);
+    assert(sfo_title(bad, sizeof bad, out, sizeof out) != 0);
+    assert(sfo_title(sfo, 10, out, sizeof out) != 0);
+    sfo[16]=200; /* count overflow */
+    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
+    sfo[16]=1; sfo[8]=200; /* key_off OOB */
+    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
+    sfo[8]=36;
+    /* tiny output buffer still safe */
+    assert(sfo_title(sfo, 64, out, 4) == 0);
+    assert(out[3] == 0);
+    /* unterminated key region: must fail, not read OOB */
+    memset(sfo, 0x41, sizeof sfo);
+    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
+    sfo[8]=36; sfo[12]=48; sfo[16]=1;
+    sfo[20]=0; sfo[22]=0x04; sfo[24]=9; sfo[28]=16; sfo[32]=0;
+    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
+    /* appmeta helper rejects malformed ids before touching the filesystem */
+    assert(sfo_appmeta_title("bad", out, sizeof out) != 0);
+    assert(sfo_appmeta_title(NULL, out, sizeof out) != 0);
+}
+
 static void test_tmdb(void) {
     unsigned char dig[20];
     char hex[41];
@@ -1751,10 +1657,27 @@ static void test_show_flags(void) {
     assert(is_homebrew_id("UCUS12345") == 0);
     assert(is_homebrew_id("KOEI12345") == 0);
 
+    /* self-hosted retro-platform ids are excluded from both gates */
+    assert(is_homebrew_id("HARC00001") == 0);
+    assert(is_homebrew_id("ELUA01234") == 0);
+    assert(is_homebrew_id("ELUS01234") == 0);
+    assert(is_homebrew_id("ELPM01234") == 0);
+    /* invalid shapes never count, matching pkgzone_wants */
+    assert(is_homebrew_id("CUSA0074") == 0);
+    assert(is_homebrew_id("LAPY2000") == 0);
+    assert(is_homebrew_id("lapy20009") == 0);
+
     /* degenerate input */
     assert(is_homebrew_id(NULL) == 0);
     assert(is_homebrew_id("") == 0);
     assert(is_homebrew_id("AB") == 0);
+
+    /* pkgzone_wants and is_homebrew_id agree on every namespace */
+    assert(pkgzone_wants("LAPY20009") == is_homebrew_id("LAPY20009"));
+    assert(pkgzone_wants("NPXS20001") == 0);
+    assert(pkgzone_wants("NPXS20001") == is_homebrew_id("NPXS20001"));
+    assert(pkgzone_wants("ELUA01234") == 0);
+    assert(pkgzone_wants("CUSA00740") == 0);
 }
 
 
@@ -1799,15 +1722,13 @@ int main(void) {
     test_fw_normalize();
     test_json();
     test_gateway_op_spoof();
-    test_ws_skip_plan();
-    test_ws_drain_length();
     test_ws_env_renders_parseable();
     test_custom_extract();
     test_ws_env();
     test_ws_env_early_report();
-    test_ws_skip_plan_early();
     test_json_oom_safe();
     test_json_hostile();
+    test_sfo();
     test_tmdb();
     test_updater();
     test_base64();

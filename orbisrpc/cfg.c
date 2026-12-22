@@ -38,6 +38,7 @@ void cfg_defaults(cfg_t *c) {
     c->show_homebrew = 1;
     c->auto_update = 1;
     c->poll_interval_s = 12;
+    c->presence_reconcile_s = 900;
     strncpy(c->token, "SET_ME", sizeof(c->token)-1);
     strncpy(c->presence_state, "On PS4", sizeof(c->presence_state)-1);
     /* Official PSN presence is just title + cover art + timer. Optional
@@ -86,6 +87,8 @@ static void clamp_cfg(cfg_t *c){
         log_msg("config: poll_interval_s %d too large; using 300", c->poll_interval_s);
         c->poll_interval_s = 300;
     }
+    if(c->presence_reconcile_s < 0) c->presence_reconcile_s = 0;
+    if(c->presence_reconcile_s > 86400) c->presence_reconcile_s = 86400;
     if(c->token[0] && !strcmp(c->token, "SET_ME"))
         log_msg("config: token is still the SET_ME placeholder");
 }
@@ -206,6 +209,13 @@ int cfg_load(const char *path, cfg_t *c) {
         }
         next.poll_interval_s = (int)o->num;
     }
+    o = jl_obj_get(root, "presence_reconcile_s");
+    if (o && o->type == JL_NUMBER) {
+        if (!isfinite(o->num) || o->num < INT_MIN || o->num > INT_MAX) {
+            jl_free(root); log_msg("config presence_reconcile_s is out of range"); return -1;
+        }
+        next.presence_reconcile_s = (int)o->num;
+    }
     o = jl_obj_get(root, "schema_version");
     if (o && o->type == JL_NUMBER) {
         if (!isfinite(o->num) || o->num < INT_MIN || o->num > INT_MAX) {
@@ -287,6 +297,7 @@ int cfg_save(const char *path, const cfg_t *c) {
     jl_obj_set(r, "auto_update",     jl_new_bool(c->auto_update));
     jl_obj_set(r, "debug",           jl_new_bool(c->debug));
     jl_obj_set(r, "poll_interval_s", jl_new_number((double)c->poll_interval_s));
+    jl_obj_set(r, "presence_reconcile_s", jl_new_number((double)c->presence_reconcile_s));
     jl_obj_set(r, "presence_state",  jl_new_string(c->presence_state));
     jl_obj_set(r, "presence_details_game", jl_new_string(c->presence_details_game));
     jl_obj_set(r, "presence_details_home", jl_new_string(c->presence_details_home));

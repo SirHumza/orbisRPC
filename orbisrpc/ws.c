@@ -349,9 +349,9 @@ static int peek_frame(ws_t *w, size_t *hdr_out, uint64_t *plen_out){
     return 1;
 }
 
-/* ws_skip_plan() lives in ws_skip.c (kept as the pure drain-arithmetic
- * helper the host tests pin) and the envelope scraper in ws_env.c. */
-#include "ws_skip.c"
+/* Envelope scraper, fragment buffer and frame header helper live beside
+ * ws.c and are included here; ws_safety compiles this translation unit
+ * whole on the host. */
 #include "ws_env.c"
 #include "ws_frag.c"
 #include "ws_frame.c"

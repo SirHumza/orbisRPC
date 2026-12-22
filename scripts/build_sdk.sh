@@ -53,7 +53,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 CFLAGS="-O2 -Wall -DORBISRPC_SDK_PAYLOAD -Iorbisrpc -Ithird_party/mbedtls/include"
 echo "=== daemon sources (SDK) ==="
-for f in log cfg jsonlite b64 template bigapp fw pkgzone gamecache notify retro custom jsonstr tmdb_crypto tmdb updater updater_http updater_util tls ws detect discord gwstate daemon compat lock supervise timesync art health main; do
+for f in log cfg jsonlite b64 template bigapp fw pkgzone gamecache notify retro custom jsonstr sfo tmdb_crypto tmdb updater updater_http updater_util tls ws detect discord gwstate daemon compat lock supervise timesync art health main; do
   # clock has no .c (header-only helper lives in compat.c); skip if missing
   [ -f "orbisrpc/$f.c" ] || continue
   "$CC" $CFLAGS -c -o "$OUT/$f.o" "orbisrpc/$f.c" || { echo "FAIL: $f"; exit 1; }

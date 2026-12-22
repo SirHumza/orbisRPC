@@ -22,9 +22,9 @@
 #define PKGZONE_HOST "pkg-zone.com"
 #define PKGZONE_MAX_HTML (192 * 1024)
 
-/* True when this title id is worth asking pkg-zone.com about: anything that is
- * not a retail CUSA id. PS1/PS2 ids are excluded on purpose -- they are handled
- * separately and PKG-Zone's answers for them are less trustworthy. */
+/* True when this title id is worth asking pkg-zone.com about: the homebrew
+ * namespace predicate shared with show_homebrew (see bigapp.h). Retail CUSA,
+ * system NPXS, retro and self-hosted retro-platform ids are excluded. */
 int pkgzone_wants(const char *title_id);
 
 /* Pure HTML scrape: copy the first meaningful <h1> text into out and build the

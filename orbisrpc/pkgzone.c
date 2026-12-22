@@ -1,7 +1,7 @@
 /* pkgzone.c - see pkgzone.h. */
 #include "pkgzone.h"
 #include "log.h"
-#include "retro.h"
+#include "bigapp.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -18,33 +18,9 @@
 #define PKGZONE_BOILERPLATE "Install HB-Store on your Playstation"
 
 int pkgzone_wants(const char *title_id){
-    if(!title_id) return 0;
-    size_t n = strlen(title_id);
-    if(n != 9) return 0;
-    /* Shape first: this only makes sense for a real TITLEID-shaped id. */
-    for(size_t i = 0; i < n; i++){
-        char c = title_id[i];
-        if(!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
-    }
-    /* Retail titles are served by Sony TMDB; never ask a third party about
-     * them, and never pay the latency. */
-    if(!strncmp(title_id, "CUSA", 4)) return 0;
-    /* Retro ids belong to retro-games, which indexes them. Ask the function
-     * that owns the prefix tables so this cannot drift from them: the
-     * hand-written list that used to live here was missing SCUS, so
-     * SCUS97399 was scraped here forever (302/500 every poll) while
-     * retro-games -- which has it -- was never consulted. */
-    if(retro_wants(title_id)) return 0;
-    /* Homebrew targeting a retro platform (self-hosted, custom-built):
-     * retro.c does not list these and neither retro-games nor pkg-zone
-     * carries them -- checked all three, HARC/ELUA/ELUS/ELPM have 0 entries
-     * everywhere. Skip the scrape (it would only 404/500 every poll); the
-     * resolver falls through to a cheap local TMDB id reject and then
-     * custom.json/config can still name them. */
-    if(!strncmp(title_id, "HARC", 4) || !strncmp(title_id, "ELUA", 4) ||
-       !strncmp(title_id, "ELUS", 4) || !strncmp(title_id, "ELPM", 4))
-        return 0;
-    return 1;
+    /* One predicate with the daemon's show_homebrew gate (see bigapp.h):
+     * valid 9-char TITLEID, not CUSA/NPXS/retro/HARC-ELUA-ELUS-ELPM. */
+    return is_homebrew_id(title_id);
 }
 
 /* --- pure scrape ----------------------------------------------------- */

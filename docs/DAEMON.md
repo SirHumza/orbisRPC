@@ -11,13 +11,18 @@ refresh user credentials.
 
 ## Gateway credentials
 
-IDENTIFY mirrors the official Discord desktop client (gateway v9): the same
-capabilities `1734653` (`0x1A77FD`, including bit 8 `AUTH_TOKEN_REFRESH`),
-the Appendix E `properties` block (`client_version 0.0.421`, build `663810`,
-`client_app_state "unfocused"`, `gateway_connect_reasons "COLD_START"`,
-per-launch `client_launch_id`, persisted `installation_id`), the full
-`client_state` object, `presence {status:"online", since:0, activities:[],
-afk:false}` and `compress:false`.
+IDENTIFY mirrors the Discord **web** client session that minted tokens taken
+from Vesktop (gateway v9): capabilities `1767421` (`0x1AF8BD`), build
+`698700`, Chrome/Mac `en-GB` user agent, web `properties` block (`os`,
+`browser`, `device`, `device_model_name`, `system_locale`,
+`has_client_mods`, browser version/OS version, app state `focused`,
+`gateway_connect_reasons "AppSkeleton"`, per-launch `client_launch_id`,
+persisted web-format `installation_id`), `client_state {guild_versions:{}}`,
+empty activity list in the initial presence and `compress:false`. REST calls
+send the matching `X-Super-Properties`, `X-Installation-ID`,
+`X-Discord-Locale`, `Origin`, UA and `/api/v9` headers. (Earlier cooked
+builds matched the desktop Electron client with capabilities `1734653`;
+that identity mismatch is what killed web tokens with 4004.)
 
 A user token is mutable: when READY carries a replacement `auth_token`, the
 daemon persists it to `config.json` (lineage-checked, so a manual edit during
@@ -41,7 +46,9 @@ until the configured token changes; it never retries the same rejected token.
 `NONE -> HOME <-> GAME`, every transition logged. Game commits need 2
 consecutive polls; closes need 2 misses. Home posts once (timerless logo
 tile) and re-posts after every reconnect (a drop can never leave a blank
-tile). Every 15 min the current state reposts regardless (reconciliation).
+tile). Every `presence_reconcile_s` seconds (default 15 min, 0 disables)
+the current state reposts regardless (reconciliation). Settings and browser
+polls hold their own presence instead of falling through to the game branch.
 
 ## Detection
 
@@ -75,16 +82,27 @@ fails with ENOMEM on any console whose ring is larger.
 
 ## Names (first hit wins, no baked tables ever)
 
-1. `titles` map in config (manual override + self-learned).
-2. Local pronunciation.xml / param.sfo / app.xml.
-3. Sony TMDB live (`<ID>_00` + HMAC-SHA1 URL) over TLS-443; port 80 is blocked
-   on a jailbroken console, so it is the last resort, not the first.
-4. pkg-zone.com, **homebrew titles only** (`pkgzone_enabled`, default on).
-   Retail titles never reach it — TMDB owns them — and PS1/PS2 ids are excluded
-   as a separate deferred problem. It is a scraped third-party page with no API
-   contract, so a layout change degrades silently to the raw title id rather
-   than blocking the presence. Every hit is written back to the `titles` map.
-5. Raw ID (never shown twice; retried after 5 min, never frozen).
+One shared `resolve_name_chain()` handles every title id, in this order:
+
+1. `titles` map in config (manual override wins over cache).
+2. `games_cache.json` (name + cover, 30-day TTL).
+3. Retro indexes for PS1/PS2/PSP prefixes.
+4. Homebrew (shared `is_homebrew_id`/`pkgzone_wants` predicate: valid 9-char
+   TITLEID, not CUSA, NPXS, retro or HARC/ELUA/ELUS/ELPM): local
+   `/system_data/priv/appmeta/<TID>/param.sfo` (fallback
+   `/user/appmeta/<TID>/param.sfo`) supplies the `TITLE` for **every**
+   installed app with no manual list and no network; when `pkgzone_enabled`
+   its cover is the deterministic `https://pkg-zone.com/images/<TID>/cover.png`.
+   If local metadata is unreadable, the pkg-zone.com page scraper is still the
+   fallback.
+5. Retail titles: Sony TMDB live (`<ID>_00` + HMAC-SHA1 URL) over TLS-443
+   only. There is no plain-HTTP port-80 retry; offline/failed TMDB falls back
+   to the local appmeta param.sfo name, then `custom.json`.
+6. Community `config/custom.json` (disk-cached 24 h) for anything still
+   unresolved.
+7. Raw ID (retried after 5 min, never frozen).
+
+Every fresh resolve is persisted to `games_cache.json`.
 
 Icon URLs from Sony's CDN still arrive as `http://` on some titles; they are
 upgraded to `https://` before use, because Discord silently drops an activity
@@ -94,8 +112,10 @@ whose artwork is a non-https external URL (the tile just shows "?").
 
 mp: proxy via external-assets → uploaded asset key → icon-pack pattern.
 Dangling keys/URLs are dropped, never sent (they blank the activity).
-Game tile carries a small system badge. mp: mappings are cached in an
-8-slot in-memory url -> mp: cache for the current boot.
+Game presence matches official PSN: cover art + bold title + timer, with no
+small corner badge, hover tooltip (`large_text`/`small_text`) or extra
+details/state line. mp: mappings are cached in an 8-slot in-memory url -> mp:
+cache for the current boot.
 
 ## Time, sessions, health
 

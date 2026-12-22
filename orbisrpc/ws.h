@@ -58,12 +58,4 @@ int ws_send_text(ws_t *w, const char *msg, size_t len);
 int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out);
 int ws_pong(ws_t *w, const unsigned char *payload, size_t len);
 int ws_close(ws_t *w);
-/* How many payload bytes the drain still has to discard after an oversized
- * frame's header has been consumed. payload_here is the count ALREADY
- * REMOVED from rbuf, never the count sitting in it -- the drain consumes
- * buffered bytes too, so passing those here double-counts and leaves the
- * stream mid-frame (seen 2026-10-09). ws_recv_frame() removes none and
- * passes 0. Saturates at 0 rather than wrapping; returns the value written.
- * Pure, so host tests can pin it. */
-uint64_t ws_skip_plan(uint64_t plen, size_t payload_here, uint64_t *skip_left_out);
 #endif

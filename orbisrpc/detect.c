@@ -9,8 +9,12 @@
  *
  * Title naming chain (shared by detect_current_game and
  * detect_name_for_title): config titles -> games_cache.json -> retro /
- * pkgzone / TMDB -> community custom.json. Fresh resolves are persisted to
- * games_cache.json. The raw TITLEID is the last-resort display fallback.
+ * local param.sfo (homebrew) / TMDB / local param.sfo (retail fallback) /
+ * pkgzone / community custom.json. Local param.sfo in appmeta names EVERY
+ * installed app with no manual list, so arbitrary homebrew works offline;
+ * pkg-zone's deterministic cover URL is paired with it when enabled. Fresh
+ * resolves are persisted to games_cache.json. The raw TITLEID is the
+ * last-resort display fallback.
  *
  * Settings / browser screen state is read from the kernel scene log
  * (kern.msgbuf OnFocusActiveSceneChanged), best-effort.
@@ -24,6 +28,7 @@
 #include "pkgzone.h"
 #include "gamecache.h"
 #include "custom.h"
+#include "sfo.h"
 #ifdef ORBISRPC_SDK_PAYLOAD
 /* Payload-SDK build: dlopen/dlsym come from the SDK libc (dlfcn);
  * there is no UserService here — user_init() below degrades. */
@@ -441,6 +446,7 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
         return 1;
     }
     int want_retro  = g_cfg.retro_enabled && retro_wants(titleId);
+    int is_hb       = is_homebrew_id(titleId);
     int try_pkgzone = !want_retro && g_cfg.pkgzone_enabled && pkgzone_wants(titleId);
     int named = 0;
     if(want_retro){
@@ -450,14 +456,30 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
         } else {
             log_msg("retro: %s not found in any index", titleId);
         }
-    } else if(try_pkgzone){
-        if(pkgzone_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+    } else if(is_hb && sfo_appmeta_title(titleId, out_name, cap) == 0){
+        /* Every installed app has param.sfo in appmeta: authoritative name,
+         * no network, no community list to update. Cover comes from pkg-zone's
+         * deterministic path only when the third-party lookup is enabled. */
+        named = 1;
+        if(src_out) *src_out = "sfo";
+        if(g_cfg.pkgzone_enabled){
+            int an = snprintf(art, sizeof art, "https://" PKGZONE_HOST
+                              "/images/%s/cover.png", titleId);
+            if(an <= 0 || (size_t)an >= sizeof art) art[0] = 0;
+        }
+        log_msg("name: %s via appmeta param.sfo", out_name);
+    } else if(is_hb){
+        if(try_pkgzone && pkgzone_resolve(titleId, out_name, cap, art, sizeof art) == 0){
             named = 1;
             if(src_out) *src_out = "pkgzone";
         }
     } else if(tmdb_resolve(titleId, out_name, cap, art, sizeof art) == 0){
         named = 1;
         if(src_out) *src_out = "tmdb";
+    } else if(sfo_appmeta_title(titleId, out_name, cap) == 0){
+        /* Retail with TMDB blocked/offline still gets its installed title. */
+        named = 1;
+        if(src_out) *src_out = "sfo";
     }
     if(!named && g_cfg.custom_enabled){
         char cart[CUSTOM_MAX_URL] = "";

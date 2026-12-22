@@ -5,12 +5,17 @@
 #include <string.h>
 
 int is_homebrew_id(const char *tid){
-    if(!tid || !tid[0]) return 0;
-    size_t n = strlen(tid);
-    if(n < 4) return 0;
+    /* Shared by the show_homebrew gate (daemon) and pkgzone_wants (scrape
+     * decision), so both always agree on what counts as homebrew:
+     * a real 9-char TITLEID, not retail CUSA, not system NPXS, not retro,
+     * and not one of the self-hosted retro-platform prefixes no index has. */
+    if(!bigapp_titleid_valid(tid)) return 0;
     if(!strncmp(tid, "CUSA", 4)) return 0;   /* retail -> TMDB */
     if(!strncmp(tid, "NPXS", 4)) return 0;   /* system -> never posted */
-    if(retro_wants(tid))             return 0; /* retro -> deliberately untouched */
+    if(retro_wants(tid))         return 0;   /* retro -> deliberately untouched */
+    if(!strncmp(tid, "HARC", 4) || !strncmp(tid, "ELUA", 4) ||
+       !strncmp(tid, "ELUS", 4) || !strncmp(tid, "ELPM", 4))
+        return 0; /* self-built retro-platform homebrew; no index carries it */
     return 1;
 }
 

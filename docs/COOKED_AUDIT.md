@@ -6,14 +6,21 @@
 
 ## Status after the `cooked` pass (updated 2026-12-22)
 
-**Corrected root cause of the 4004 / logout loop.** The earlier "bit 8
-(`AUTH_TOKEN_REFRESH`) causes Discord to kill the desktop token" theory was
-wrong: live tests kept dying with capabilities `16125` too. The user token is
-*mutable*: the official desktop client advertises capabilities `1734653` on
-gateway v9, and when READY carries a replacement `auth_token` it persists and
-uses it (plus the wrapped `qos_token`). Ignoring READY rotation leaves a dead
-token in config -> 4003 -> 4004. See `docs/research/discord-gateway-spec.md`
-(issue #56) and commit `890b21d`.
+**Final root cause of the 4004 / logout loop (live-proven).** Tokens taken
+from Vesktop are **web-client** tokens; Discord kills them when gateway
+IDENTIFY or REST headers identify a different client. The first `cooked`
+pass still used desktop capabilities `1734653` / Electron properties and kept
+dying. Commit `dd6f9e5` matches the web identity the token was minted for:
+capabilities `1767421`, build `698700`, Chrome/150.0.0.0 Mac `en-GB` UA, web
+`properties` (os/browser/locale/has_client_mods/client_app_state focused/
+AppSkeleton), `client_state {guild_versions:{}}` and matching REST headers
+(`X-Super-Properties`, `X-Installation-ID`, `X-Discord-Locale`, Origin).
+Live soak on PS4 9.00 after `dd6f9e5`: gateway READY with qos token, **zero
+4004**, REST `/users/@me` 200, external-assets 200, session survives restart.
+A READY replacement `auth_token` is still persisted lineage-checked and the
+wrapped `qos_token` is echoed while the token hash matches (commit `890b21d`,
+`c76eccc`), because the token remains mutable server-side. The earlier bit-8
+(`AUTH_TOKEN_REFRESH`) theory was disproven first.
 
 Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`,
 `ORBISRPC_STRICT_SECRETS=1 python3 tests/e2e_consumer.py`):
@@ -54,14 +61,18 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
   locals; `fw` packed fallback decodes a 32-bit field; `discord_set_presence`
   dead wrapper removed; daemon dead sleep branch removed; clean-exit
   `health_mark_clean()` called on the normal shutdown path.
-- **Issues**: #37 submissions folded into `config/custom.json` (41 entries);
-  #49 non-trophy app ids included; #55/#56 gateway credential flow above (#56
-  spec doc still lives on `origin/research/discord-gateway-spec`).
+- **Issues**: #37 submissions folded into `config/custom.json` (42 entries,
+  including `SSBU00001` Smash Ultimate (SSBU)); #49 non-trophy app ids
+  included; #55/#56 web-identity + gateway credential flow above and
+  live-verified (#56 spec doc still lives on
+  `origin/research/discord-gateway-spec`).
 - **Tests**: tracked ELF binaries removed; `tests/Makefile` / `build_sdk.sh`
   source lists updated; e2e gates updated for caps 1734653 / v9 / rotation
   persistence / qos echo / installation id / REST v9.
 
-- **Dead-module removal**: `appdb.c/.h` and `sfo.c/.h` deleted (zero daemon callers); `build_sdk.sh` and `tests/Makefile` no longer compile or link SQLite; `detect.c` header documents the real BigApp + name-chain behaviour; duplicate `remember_titleid` calls removed; `pkgzone.c` HARC/ELUA comment aligned with code.
+- **Dead-module removal**: `appdb.c/.h` deleted (zero daemon callers); `build_sdk.sh` and `tests/Makefile` no longer compile or link SQLite; `detect.c` header documents the real BigApp + name-chain behaviour; duplicate `remember_titleid` calls removed. `sfo.c/.h` is restored (pure parser only) for on-console appmeta naming; `ws_skip.c` deleted and its test-only arithmetic replaced by the whole-`ws.c` `ws_safety` suite.
+- **Homebrew coverage without manual entries**: every installed app has `/system_data/priv/appmeta/<TID>/param.sfo`; `resolve_name_chain()` reads its `TITLE` for homebrew (and as retail fallback when TMDB is unreachable), paired with pkg-zone's deterministic cover URL when `pkgzone_enabled`. pkg-zone scrape and `custom.json` remain fallbacks.
+- **Audit cleanup (final batch)**: TMDB plain-HTTP port-80 fallback removed (TLS-only; no heartbeat/poll stall); `presence_reconcile_s` added to config (default 900, 0 disables, clamped 0–86400) and used by the daemon instead of hardcoded 900; `is_homebrew_id` and `pkgzone_wants` share one predicate (valid 9-char TITLEID, not CUSA/NPXS/retro/HARC/ELUA/ELUS/ELPM); `config/custom.json` gains issue #37 `SSBU00001`; `tests/e2e_consumer.py` gates the new invariants; `docs/CONFIG.md`, `docs/DAEMON.md`, `docs/PRODUCTION.md` synced to current defaults (official PSN presence, no small badge, web identity, local appmeta naming).
 - **Gateway loop hardening (follow-up batch)**: `discord_close_code_rc()`
   classifies closes (4004 park, 4008 >=60 s backoff, 4010-4014 permanent
   stop with daemon exit 1 via `gw_fatal`, others reconnect); presence
@@ -79,17 +90,17 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
 
 Still open:
 
-- Live verification of #55/#56 (no 4004 after rotation, REST 200,
-  external-assets 200, presence + cover + "Playing on PlayStation") is
-  **blocked**: the token in `/data/orbisRPC/config.json` is dead and the
-  remaining valid session token must not be used without user approval.
-  New ELF (build Dec 22 2026, `890b21d` + follow-ups) is built, not deployed.
-- Phase 1/2 aggressive cuts beyond procwalk/dead wrappers (ws_skip,
-  updater transport split, support-module folding, LOC ~8k -> ~4k) are not
-  done; see `docs/SIMPLIFY_PLAN.md`.
-- Entries below are the original audit register (line numbers pre-remake);
-  several were fixed in `f92c571`/`890b21d` as listed above — trust the
-  status blocks and current code over stale line references.
+- Live verification of #55/#56 is **done** (2026-12-22): new ELF deployed
+  to `/data/payloads/orbisrpcooked`, READY with qos token, zero 4004,
+  REST + external-assets 200, official PSN presence verified via bot gateway
+  (`platform:"ps4"`, Minecraft cover, title, timer, no badge/firmware lines),
+  session resumed across restart. Mini-badge/tooltips removed in `34b5d29`.
+- Phase 1/2 aggressive cuts beyond procwalk/dead wrappers/ws_skip (updater
+  transport split, support-module folding, LOC ~8k -> ~4k) are not done;
+  see `docs/SIMPLIFY_PLAN.md`.
+- Remaining register entries below not marked FIXED are unclaimed; the
+  original line references predate the remake — trust status blocks and
+  current code over stale line numbers.
 
 ## 1. Discord gateway / token / WebSocket
 
@@ -106,13 +117,13 @@ Still open:
 - `orbisrpc/discord.c:555-561` — `started_epoch >= 1e11` emits `"timestamps":{}` (empty object). — **OPEN**
 - `orbisrpc/discord.h:32-33` vs `orbisrpc/discord.c:628-659` — Header promises `large_image = "<base><lower titleId>.png"`; code requires `application_id` and sends only `mp:` or a bare asset key. — **FIXED**
 - `orbisrpc/discord.c:216-218` — Comment claims capability 1734653 includes AUTH_TOKEN_REFRESH "consumed by auth-rotation path", but nothing re-IDENTIFYs with a rotated token. — **OPEN**
-- `orbisrpc/ws_skip.c:19`, `orbisrpc/ws.h:58` — 33 lines plus two contradictory doc blocks for `skip_left`; the sole production call passes 0. — **OPEN**
+- `orbisrpc/ws_skip.c:19`, `orbisrpc/ws.h:58` — 33 lines plus two contradictory doc blocks for `skip_left`; the sole production call passes 0. — **FIXED** (`ws_skip.c` deleted; drain covered by `test_ws_safety` compiling `ws.c`)
 - `orbisrpc/ws.c:292`, `orbisrpc/discord.c:766` — `ws.c` now sends CLOSE code 1000 instead of an empty payload (1005). A >16 KB presence is still refused by `ws_send_text` → -1; title/URL fields are capped far below that, so it is theoretical. — **PARTIAL**
 - `orbisrpc/discord.c:263-273` — Heartbeat op1 `d` is an object `{"seq":N,"qos":{...}}`; gateway expects `seq` as integer or null. — **OPEN**
 - `orbisrpc/discord.c:252` — IDENTIFY presence sends `"status":"unknown"`, not a Discord status (online/idle/dnd/offline); op3 builders send `"online"`. — **OPEN**
 - `orbisrpc/discord.c:257-258` — `qos_token` injected into IDENTIFY and persisted plaintext in config (`orbisrpc/daemon.c:213`); 76 refs across 9 files. — **OPEN**
 - `orbisrpc/discord.c:364`, `orbisrpc/discord.c:791` — Only close 4004 is fatal; 4001/4003/4005/4010-4014 return -1 so the daemon hot-loops re-IDENTIFY. — **FIXED**
-- **ROOT CAUSE (CORRECTED 2026-12-22) — `orbisrpc/discord.c`** — the user token is mutable. Official desktop IDENTIFY uses capabilities `1734653` on gateway v9; READY may return a replacement `auth_token` and a `qos_token`, and the client must persist the replacement and echo wrapped QoS. The earlier `16125`/bit-8-off theory was disproven by live tests. Fixed in `890b21d` (caps 1734653, v9, READY drain, rotation persistence, qos wrap/echo). — **FIXED** (host-tested; live verification pending)
+- **ROOT CAUSE (CORRECTED 2026-12-22) — `orbisrpc/discord.c`** — tokens from Vesktop are web-client tokens; Discord rejects gateway/REST identity mismatches with 4004. Fixed finally in `dd6f9e5` (web identity caps `1767421`, build `698700`, Chrome/Mac UA, web properties, REST headers), plus mutable-token READY rotation/qos persistence from `890b21d`/`c76eccc`. — **FIXED** (live-verified on PS4 9.00, zero 4004)
 
 ## 2. Presence / art
 
@@ -133,7 +144,7 @@ Still open:
 - `orbisrpc/daemon.c:456` — LAN kill switch is comment only; zero `bind`/`listen`/`accept` in repo. — **OPEN**
 - `orbisrpc/daemon.c:414-415` — Re-injecting a payload cannot replace the running one (lock held → stand down → return 0 reported as success). — **OPEN**
 - `orbisrpc/daemon.h:6-8` — Contract "returns 2 on 4004" is false; no `return 2` exists; 4004 is swallowed at `orbisrpc/daemon.c:583-588` into a silent constant 12 s `sleep_stop` → `continue` loop forever. — **OPEN**
-- `orbisrpc/daemon.c:854-857` — Comment says settings poll skips game decision, but the `if/else` chain falls through to `else if(name[0])`; the 15-min reconcile sets `need_post=1` so game presence overwrites "In Settings" every 15 min. — **OPEN**
+- `orbisrpc/daemon.c:854-857` — Comment says settings poll skips game decision, but the `if/else` chain falls through to `else if(name[0])`; the 15-min reconcile sets `need_post=1` so game presence overwrites "In Settings" every 15 min. — **FIXED** (settings/browser hold branch; reconcile interval now `g_cfg.presence_reconcile_s`)
 - `orbisrpc/lock.c:76-89` — Stale reclaim TOCTOU (unconditional remove then reopen; two daemons can both reclaim). — **OPEN**
 - `orbisrpc/lock.c:100-101` — `lock_release` removes by path with no pid check; can delete a successor's lock. — **OPEN**
 - `orbisrpc/lock.c:32,34,35` — Failure polarity inverted: sysctl error returns 0 (dead, steal) but oversize table returns 1 (live, stand down forever). — **OPEN**
@@ -143,7 +154,7 @@ Still open:
 - `orbisrpc/daemon.c:987-988` — Dead condition `if(sleep_stop(...)) break; break;`. — **OPEN**
 - `orbisrpc/config_lock.h:23` — `F_SETLKW` blocking with no timeout, entered from the 1 s gateway tick; an external holder freezes heartbeats indefinitely. — **FIXED**
 - `orbisrpc/timesync.c:47-48` — 3 s `SO_RCVTIMEO`/`SO_SNDTIMEO` + unbounded `getaddrinfo` inside loop; header's "never stall heartbeats" is false. — **FIXED**
-- `orbisrpc/health.c:108-112` — 125 lines of marker/counter machinery guard a 4-line no-op; `daemon_run` normal exit (`:1018-1027`) never calls `health_mark_clean()` (only `!enabled` at `:441`), so sub-60 s boots are counted as a crash next boot. — **OPEN**
+- `orbisrpc/health.c:108-112` — 125 lines of marker/counter machinery guard a 4-line no-op; `daemon_run` normal exit (`:1018-1027`) never calls `health_mark_clean()` (only `!enabled` at `:441`), so sub-60 s boots are counted as a crash next boot. — **FIXED** (`health_mark_clean()` on normal exit at `daemon.c:1108`; fsync path fix)
 - `orbisrpc/supervise.c:64-67`, `:82`, `:86-87` — `siglongjmp` out of SEGV/BUS/ILL/FPE handler leaves malloc/locks inconsistent then the hook does real I/O; `sigsetjmp` is only reached after `sigaction` is armed → early fault longjmps into uninitialized `s_jmp`. — **OPEN**
 
 ## 4. Title resolution
@@ -158,10 +169,10 @@ Still open:
 - `orbisrpc/detect.c:577-624` — Second divergent resolver (skips `gamecache_get`/`custom_resolve`, runs TMDB first even for retro ids). — **OPEN**
 - `orbisrpc/appdb.c:1-147` + `orbisrpc/sfo.c:1-67` — Dead in daemon (zero callers in `orbisrpc/`, only tests); `orbisrpc/detect.c:14` still advertises the app.db tier; `orbisrpc/appdb.c:24` is a third copy of the valid-tid rule. — **FIXED** (modules deleted, `detect.c` header rewritten, SQLite dropped from the SDK build and host test link, tests removed)
 - `orbisrpc/bigapp.c:36-41` — `app_id == -1` maps to `BIGAPP_NONE` (home) while other negatives map to `UNKNOWN`; a failed query is treated as game closed. — **OPEN**
-- `orbisrpc/bigapp.c:7-15` vs `orbisrpc/pkgzone.c:20-46` — Two divergent homebrew predicates (`is_homebrew_id` accepts any id ≥4 chars incl. HARC/ELUA; `pkgzone_wants` demands 9 chars and rejects HARC/ELUA/ELUS/ELPM despite comment). — **OPEN**
+- `orbisrpc/bigapp.c:7-15` vs `orbisrpc/pkgzone.c:20-46` — Two divergent homebrew predicates (`is_homebrew_id` accepts any id ≥4 chars incl. HARC/ELUA; `pkgzone_wants` demands 9 chars and rejects HARC/ELUA/ELUS/ELPM despite comment). — **FIXED** (`pkgzone_wants` returns the single `is_homebrew_id` predicate; tests pin agreement)
 - `orbisrpc/detect.c:54-56` — Unreachable code: `#ifndef ORBISRPC_SDK_PAYLOAD` nested inside `#ifdef ORBISRPC_SDK_PAYLOAD`; `orbisrpc/detect.c:451` `if(fg == 2)` is dead. — **OPEN**
 - `orbisrpc/gamecache.c:86-87` (+ `:14`, `:146`, `:229`, `:70-71`) — Per-entry budget 720 B vs escaped worst case ~1300 B → serialize returns NULL, nothing written; `s_loaded_from_file` is a dead flag; a future `at` makes now-when negative so the row never expires. — **OPEN**
-- `orbisrpc/tmdb.c:299-303` — Chained transports contradict the design note (22 s TLS then 10 s plain HTTP retry that the comment says is blocked). — **OPEN**
+- `orbisrpc/tmdb.c:299-303` — Chained transports contradict the design note (22 s TLS then 10 s plain HTTP retry that the comment says is blocked). — **FIXED** (`http_get`/port-80 fallback deleted; TLS-only with local param.sfo/custom fallthrough)
 - `orbisrpc/jsonstr.c:29-37` — Surrogate pairs not combined → emoji/astral titles become invalid UTF-8; `orbisrpc/pkgzone.c:77` checks `i + 4 < len` before `strncmp(..., "&nbsp;", 6)` → reads `src[i+5]` when `i + 5 == len`. — **FIXED**
 
 ## 5. Config / JSON / TLS / updater / log
@@ -172,7 +183,7 @@ Still open:
 - `orbisrpc/updater.c`, `orbisrpc/updater_http.c`, `orbisrpc/updater_util.c` — Dead self-update code in daemon (only notify is used; docs claim signed self-updates). — **OPEN**
 - `orbisrpc/log.c` — Log rotation unbounded (grows without cap). — **OPEN**
 - `orbisrpc/fw.c` — `fw` fallback is dead. — **OPEN**
-- Docs overclaim: `docs/CONFIG.md:55`, `docs/DAEMON.md:92`, `docs/PRODUCTION.md:25` — "Signed self-updates / boot rollback" (`orbisrpc/updater.h:1,10-12` is notify-only; `orbisrpc/daemon.c:477-492` only calls `updater_check_notify`; `tests/e2e_consumer.py:75` asserts rollback symbols absent; `docs/INSTALLER.md:72-73` says the daemon never replaces itself). — **OPEN**
+- Docs overclaim: `docs/CONFIG.md:55`, `docs/DAEMON.md:92`, `docs/PRODUCTION.md:25` — "Signed self-updates / boot rollback" (`orbisrpc/updater.h:1,10-12` is notify-only; `orbisrpc/daemon.c:477-492` only calls `updater_check_notify`; `tests/e2e_consumer.py:75` asserts rollback symbols absent; `docs/INSTALLER.md:72-73` says the daemon never replaces itself). — **FIXED** (CONFIG/DAEMON/PRODUCTION rewritten for notify-only updates, 30-day cache, real detection/naming scope, web identity)
 
 ## 6. Tests / CI / docs
 
@@ -182,14 +193,14 @@ Still open:
 - `docs/CONFIG.md:5-6` — "SET_ME token logs reminder and daemon waits" is false: `orbisrpc/daemon.c:464-471` returns 1, `orbisrpc/supervise.c:83-84` breaks, `orbisrpc/main.c:17` exits. — **OPEN**
 - `docs/PRODUCTION.md:15-18` — Detection claims sandbox-mount scan + save/appdir/atime + eboot fast-switch; `docs/DAEMON.md:36-39` says BigApp+TitleId only; `tests/e2e_consumer.py:116-118` admits not implemented. — **OPEN**
 - `docs/PRODUCTION.md:3-7`, `:77` — Stale "Verified ALL PASS Production" report for a different build/size; `docs/NATIVE_PROGRESS.md:118` "No console test was run"; `:125-132` gates open. — **OPEN**
-- `docs/DAEMON.md:85`, `docs/PRODUCTION.md:23` — "7-day disk cache" is false (`orbisrpc/gamecache.h:28` is 30 days; art cache deleted). — **OPEN**
+- `docs/DAEMON.md:85`, `docs/PRODUCTION.md:23` — "7-day disk cache" is false (`orbisrpc/gamecache.h:28` is 30 days; art cache deleted). — **FIXED** (docs state 30-day TTL and 8-slot per-boot mp cache)
 - `tests/Makefile:20-22` — Host suite omits `daemon.c`, `detect.c`, `lock.c`, `ws.c`, `tls.c`, `updater.c`, `main.c`; rotation persistence, 4004 wait, safe mode, and detection are never compiled in tests. — **OPEN**
 - `tests/test_auth_rotation.c:10-11` — "Failed save leaves pending rotation eligible" calls the same pure function twice with identical args; no save/filesystem involved. — **OPEN**
 - `tests/test_gateway_safety.c:468-478` — Pins `ws_env` capturing `auth_token` from a non-READY MESSAGE_CREATE; depth-1 READY token is never captured/tested; real `ws.c` feed path is stubbed (`tests/test_gateway_safety.c:49-77`, `tests/test_utils.c:43-47`). — **OPEN**
 - `tests/test_utils.c:31-34`, `:757-773` — `detect_media_type` test stub; `art_post` compiles to return -1 on host (`orbisrpc/art.c:101-106`) so `art_resolve_mp == 0` is trivially true; SDK-mode REST/fingerprint code never runs. — **OPEN**
 - `tests/e2e_consumer.py:85-94` — "contracts" gates are substring checks on source; linkage gate silently skips when ELF is absent (`:121-125`). — **OPEN**
 - `.github/workflows/ci.yml:45-49`, `.github/workflows/release.yml:93`, `README.md:44` — "Firmware support 5.05-14.04" only greps `0x1350..0x1404`; `ci.yml` never builds the Setup PKG/installer; `release.yml:66` builds on tag with no tests after `curl|tar` toolchain and unchecksummed `.deb` unpack (`scripts/setup-pkgtool-openssl.sh:43-46`). — **OPEN**
-- `docs/DAEMON.md:24-25` + `docs/NATIVE_PROGRESS.md:31-32`, `:122-123` — Claims "no browser-client fingerprint fields / no impersonation fields" while `orbisrpc/discord.c:212-244` hardcodes Electron UA, capabilities 1734653, `client_build_number 474029`, launch UUIDs; `orbisrpc/art.c:121-148` sends `X-Super-Properties`; `tests/test_gateway_safety.c:112-118` pins them. — **OPEN**
+- `docs/DAEMON.md:24-25` + `docs/NATIVE_PROGRESS.md:31-32`, `:122-123` — Claims "no browser-client fingerprint fields / no impersonation fields" while `orbisrpc/discord.c` sends client identity fields. — **FIXED** (`docs/DAEMON.md` now documents the exact web identity; NATIVE_PROGRESS is a dated historical log)
 
 ## Remake priorities
 

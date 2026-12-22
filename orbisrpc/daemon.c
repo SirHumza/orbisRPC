@@ -760,17 +760,21 @@ int daemon_run(void){
                     log_msg("alive: %s", s_sess.active ? s_sess.last : "idle");
                 }
                 /* State reconciliation: re-post current presence every
-                 * 15 min so a silently desynced tile (dropped update,
-                 * stale cache, missed reconnect) heals itself without
-                 * any state change. Timer/source values are re-read at
-                 * post time, so this never disturbs a live session. */
+                 * presence_reconcile_s (default 15 min, 0 disables) so a
+                 * silently desynced tile (dropped update, stale cache,
+                 * missed reconnect) heals itself without any state change.
+                 * Timer/source values are re-read at post time, so this
+                 * never disturbs a live session. */
                 {
-                    if(s_sess.last_reconcile == 0) s_sess.last_reconcile = now;
-                    if(now - s_sess.last_reconcile >= 900){
-                        s_sess.last_reconcile = now;
-                        if(s_sess.active && s_sess.last[0]) need_post = 1;
-                        else s_sess.home_posted = 0;
-                        log_msg("reconcile: reposting current state");
+                    int recon_s = g_cfg.presence_reconcile_s;
+                    if(recon_s > 0){
+                        if(s_sess.last_reconcile == 0) s_sess.last_reconcile = now;
+                        if(now - s_sess.last_reconcile >= (int64_t)recon_s){
+                            s_sess.last_reconcile = now;
+                            if(s_sess.active && s_sess.last[0]) need_post = 1;
+                            else s_sess.home_posted = 0;
+                            log_msg("reconcile: reposting current state");
+                        }
                     }
                 }
                 /* Hourly health metrics: uptime, posts, reconnects, fails. */
@@ -903,7 +907,7 @@ int daemon_run(void){
                     else if(in_settings || in_browser){
                         /* Settings/browser already posted (or suppressed):
                          * hold this poll. Falling through to the game branch
-                         * let the 15-min reconcile overwrite "In Settings". */
+                         * let the periodic reconcile overwrite "In Settings". */
                     }
 
                 /* Settings or the browser has already spoken for this poll:

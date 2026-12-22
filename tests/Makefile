@@ -15,7 +15,7 @@ MBEDTLS_DIR := ../third_party/mbedtls/library
 # POSIX-only mbedTLS modules are excluded from the payload-compatible host link.
 MBEDTLS_SRCS := $(filter-out $(MBEDTLS_DIR)/net_sockets.c $(MBEDTLS_DIR)/timing.c $(MBEDTLS_DIR)/entropy_poll.c,$(wildcard $(MBEDTLS_DIR)/*.c))
 
-ORBIS_SRCS := ../orbisrpc/jsonlite.c ../orbisrpc/b64.c ../orbisrpc/template.c ../orbisrpc/tmdb_crypto.c ../orbisrpc/updater_util.c ../orbisrpc/art.c ../orbisrpc/log.c ../orbisrpc/health.c ../orbisrpc/compat.c ../orbisrpc/cfg.c ../orbisrpc/discord.c ../orbisrpc/bigapp.c ../orbisrpc/pkgzone.c ../orbisrpc/gamecache.c ../orbisrpc/fw.c ../orbisrpc/notify.c ../orbisrpc/retro.c ../orbisrpc/custom.c ../orbisrpc/jsonstr.c ../orbisrpc/timesync.c ../orbisrpc/supervise.c ../orbisrpc/lock.c
+ORBIS_SRCS := ../orbisrpc/jsonlite.c ../orbisrpc/b64.c ../orbisrpc/template.c ../orbisrpc/tmdb_crypto.c ../orbisrpc/updater_util.c ../orbisrpc/art.c ../orbisrpc/log.c ../orbisrpc/health.c ../orbisrpc/compat.c ../orbisrpc/cfg.c ../orbisrpc/discord.c ../orbisrpc/bigapp.c ../orbisrpc/pkgzone.c ../orbisrpc/gamecache.c ../orbisrpc/fw.c ../orbisrpc/notify.c ../orbisrpc/retro.c ../orbisrpc/custom.c ../orbisrpc/jsonstr.c ../orbisrpc/timesync.c ../orbisrpc/supervise.c ../orbisrpc/lock.c ../orbisrpc/sfo.c
 INST_SRCS := ../installer/icfg.c ../installer/jsonlite.c
 ORBIS_OBJS := $(patsubst ../orbisrpc/%.c,$(OBJDIR)/orbis_%.o,$(ORBIS_SRCS))
 INST_OBJS := $(patsubst ../installer/%.c,$(OBJDIR)/inst_%.o,$(INST_SRCS))
@@ -52,11 +52,10 @@ $(OBJDIR):
 $(ASAN_OBJDIR):
 	mkdir -p $(ASAN_OBJDIR)
 
-# test_utils.c #includes ws_skip.c and ws_env.c directly (they are the pure
-# parts of ws.c, which cannot be linked on the host because it owns a
-# tls_ctx_t). They must be listed here or make treats the object as up to date
-# after they change -- which silently tested stale code.
-$(OBJDIR)/test_utils.o: test_utils.c $(HDRS) ../orbisrpc/ws_skip.c ../orbisrpc/ws_env.c ../orbisrpc/ws_env.h ../orbisrpc/ws_frame.c | $(OBJDIR)
+# test_utils.c #includes ws_env.c directly (a pure part of ws.c, which cannot
+# be linked on the host because it owns a tls_ctx_t). Listed here so make
+# rebuilds the object when the included source changes.
+$(OBJDIR)/test_utils.o: test_utils.c $(HDRS) ../orbisrpc/ws_env.c ../orbisrpc/ws_env.h ../orbisrpc/ws_frame.c | $(OBJDIR)
 	$(CC) $(CFLAGS) -c -o $@ test_utils.c
 
 $(OBJDIR)/orbis_%.o: ../orbisrpc/%.c $(HDRS) | $(OBJDIR)
@@ -71,7 +70,7 @@ $(OBJDIR)/inst_%.o: ../installer/%.c | $(OBJDIR)
 $(OBJDIR)/mbed_%.o: $(MBEDTLS_DIR)/%.c | $(OBJDIR)
 	$(CC) $(CFLAGS) -Wno-unused-parameter -c -o $@ $<
 
-$(ASAN_OBJDIR)/test_utils.o: test_utils.c $(HDRS) ../orbisrpc/ws_skip.c ../orbisrpc/ws_env.c ../orbisrpc/ws_env.h ../orbisrpc/ws_frame.c | $(ASAN_OBJDIR)
+$(ASAN_OBJDIR)/test_utils.o: test_utils.c $(HDRS) ../orbisrpc/ws_env.c ../orbisrpc/ws_env.h ../orbisrpc/ws_frame.c | $(ASAN_OBJDIR)
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -c -o $@ test_utils.c
 
 $(ASAN_OBJDIR)/orbis_%.o: ../orbisrpc/%.c $(HDRS) | $(ASAN_OBJDIR)

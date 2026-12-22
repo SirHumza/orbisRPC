@@ -45,6 +45,8 @@ typedef struct {
     int auto_update;       /* check GitHub releases once per boot, stage newer */
     int debug;             /* verbose debug logging (per-poll detail, no secrets) */
     int poll_interval_s;   /* game-check cadence */
+    int presence_reconcile_s; /* re-post the current presence every N seconds
+                               * so a desynced tile heals (0 disables). */
     char presence_state[128];  /* legacy: "On PS4". If changed from the default it
                                 * overrides presence_details_game, so existing
                                 * customisations keep working. Supports %tokens%. */
