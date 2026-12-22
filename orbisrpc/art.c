@@ -12,6 +12,7 @@
 #include "log.h"
 #include "updater_http.h"
 #include "b64.h"
+#include "clock.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -254,6 +255,19 @@ static int art_post(const char *app_id, const char *token, const char *url,
 #endif
 }
 
+/* Negative cache: a URL that just failed (bad host, 4xx, malformed body)
+ * is not re-POSTed on every presence rebuild/reconcile for 5 minutes. Keeps
+ * the daemon from hammering Discord's external-assets endpoint with a
+ * broken cover and looks like a client that simply has no art to send. */
+#define ART_FAIL_BACKOFF_S 300
+static char s_fail_url[512];
+static int64_t s_fail_until = 0;
+
+static void art_mark_failed(const char *url){
+    snprintf(s_fail_url, sizeof s_fail_url, "%s", url ? url : "");
+    s_fail_until = orbis_mono_s() + ART_FAIL_BACKOFF_S;
+}
+
 int art_resolve_mp(const char *app_id, const char *token, const char *url,
                    char *out_mp, size_t cap){
     if(!app_id || !app_id[0] || !token || !token[0] || !url || !url[0] ||
@@ -265,16 +279,23 @@ int art_resolve_mp(const char *app_id, const char *token, const char *url,
         out_mp[cap - 1] = 0;
         return 1;
     }
+    if(s_fail_url[0] && !strcmp(s_fail_url, url) &&
+       orbis_mono_s() < s_fail_until)
+        return 0;
     static char resp[ART_RESP_MAX];
     size_t rlen = 0;
     if(art_post(app_id, token, url, resp, sizeof resp, &rlen) != 0){
         log_msg("art: external-assets POST failed");
+        art_mark_failed(url);
         return 0;
     }
     if(!art_parse_mp(resp, rlen, url, out_mp, cap)){
         log_msg("art: no mp path for url (resp %zuB: %.120s)", rlen, resp);
+        art_mark_failed(url);
         return 0;
     }
+    s_fail_url[0] = 0;
+    s_fail_until = 0;
     art_cache_put(url, out_mp);
     log_msg("art: resolved mp (%zuB)", strlen(out_mp));
     return 1;

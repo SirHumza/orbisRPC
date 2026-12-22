@@ -623,10 +623,13 @@ void discord_clear_credentials(discord_t *d){
 }
 
 static int presence_window_open(const discord_t *d, int64_t now){
+    /* Discord's documented gateway presence limit is 5 updates per 60
+     * seconds per connection; matching it keeps bursts (launch flicker,
+     * reconcile) from tripping 4008/coalescing on the server side. */
     int recent = 0;
     for(size_t i = 0; i < sizeof d->presence_sent_at / sizeof d->presence_sent_at[0]; i++){
         int64_t sent = d->presence_sent_at[i];
-        if(sent > 0 && (now < sent || now - sent < 20)) recent++;
+        if(sent > 0 && (now < sent || now - sent < 60)) recent++;
     }
     return recent < 5;
 }

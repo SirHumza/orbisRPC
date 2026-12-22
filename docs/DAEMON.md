@@ -88,19 +88,23 @@ One shared `resolve_name_chain()` handles every title id, in this order:
 2. `games_cache.json` (name + cover, 30-day TTL).
 3. Retro indexes for PS1/PS2/PSP prefixes.
 4. Homebrew (shared `is_homebrew_id`/`pkgzone_wants` predicate: valid 9-char
-   TITLEID, not CUSA, NPXS, retro or HARC/ELUA/ELUS/ELPM): local
-   `/system_data/priv/appmeta/<TID>/param.sfo` (fallback
-   `/user/appmeta/<TID>/param.sfo`) supplies the `TITLE` for **every**
-   installed app with no manual list and no network; when `pkgzone_enabled`
-   its cover is the deterministic `https://pkg-zone.com/images/<TID>/cover.png`.
-   If local metadata is unreadable, the pkg-zone.com page scraper is still the
-   fallback.
+   TITLEID, not CUSA, NPXS, retro or HARC/ELUA/ELUS/ELPM): `pkgzone_resolve()`
+   when `pkgzone_enabled` (name/cover from pkg-zone.com), otherwise
+   `custom.json`. A missing cover for any named title is filled from the
+   configurable `cover_url_template` (e.g.
+   `https://pkg-zone.com/images/{TID}/cover.png`) while `pkgzone_enabled` is
+   on.
 5. Retail titles: Sony TMDB live (`<ID>_00` + HMAC-SHA1 URL) over TLS-443
-   only. There is no plain-HTTP port-80 retry; offline/failed TMDB falls back
-   to the local appmeta param.sfo name, then `custom.json`.
-6. Community `config/custom.json` (disk-cached 24 h) for anything still
-   unresolved.
+   only. There is no plain-HTTP port-80 retry. TMDB's `category` also
+   classifies unknown media apps (`gde` = Watching, `gdn` = Listening),
+   alongside the known Netflix/YouTube/Spotify IDs. Offline/failed TMDB
+   falls through to `pkgzone`/`custom.json`.
+6. Community `config/custom.json` (disk-cached 24 h, failed refresh backs
+   off 60 s, fresh-cache misses don't refetch) for anything unresolved.
 7. Raw ID (retried after 5 min, never frozen).
+
+Local appmeta `param.sfo` is no longer part of the naming or media
+classification chain; the SFO parser was removed.
 
 Every fresh resolve is persisted to `games_cache.json`.
 
@@ -122,6 +126,29 @@ cache for the current boot.
 SNTP (connected UDP, Nov 2023–Dec 2034 window) drives timer ms. Sessions
 persist atomically with validation; 10-min resume window; playtime ledger.
 Health: dirty-boot marker (marker-first ordering), crash counter, 3-strike
-safe mode. Updates are check-and-notify only; the setup app installs them.
+safe mode. Updates: once per boot, `auto_update_install=1` fetches the
+latest release JSON, selects only the allowlisted `orbisRPC.elf` asset
+(https GitHub URL + size + `sha256:` digest), downloads over allowlisted
+hosts/redirects, verifies size + ELF64 x86-64 ET_DYN header + sha256, backs
+up both payload paths to timestamped `.bak-*` files, stages tmp + fsync and
+atomically renames both. The daemon then exits cleanly (code 2) and `main.c`
+reloads the new payload with `execv`; a failed tag is remembered for 24 h so
+no update loop is possible. `auto_update_install=0` keeps check-and-notify
+only. Safe mode skips updates entirely.
+
+Stealth/timing: gateway IDENTIFY, WebSocket Upgrade and REST external-assets
+share the same Vesktop/web identity; presence updates are rate-limited to
+Discord's 5-per-60s window with latest-state coalescing; the presence heal
+interval carries +/-10% jitter; failed external-assets URLs back off 5 min;
+heartbeats keep their initial random jitter and reconnects use exponential
+jittered backoff (4008 rate limits force >=60 s).
+
+Local receipts (0600, atomic tmp+fsync+rename): `status.json` (build,
+connected, token_rejected, counts, uptime, current title/name,
+session_started, 16-hex token fingerprint, update/error state) and
+`stats.json` (per-title playtime totals from both `playtime.log`
+generations + last session). A gateway close 4004 sets `token_rejected` in
+status.json, logs once, and raises a throttled + once-per-boot notification
+while parking until `config.json` changes.
 Single-instance lock: atomic create plus heartbeat mtime (60 s stale window,
 rewritten from the daemon's 1-second sleep loop and main loop).

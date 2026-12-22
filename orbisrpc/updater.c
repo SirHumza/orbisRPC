@@ -1,22 +1,13 @@
-/* updater.c - update CHECK. Pure logic (host-tested) plus PS4 HTTPS.
+/* updater.c - release check + verified daemon self-update.
  *
  * Once per daemon boot, when enabled:
  *   GET https://api.github.com/repos/<repo>/releases/latest
- *   -> tag_name
- *   if the tag is newer than ORBISRPC_VERSION, notify. Nothing else.
- *
- * This deliberately does NOT download or install anything. It used to fetch
- * orbisrpc.bin from the release and activate it over the live payload, which
- * made every boot a remote-code-execution path. Updates are applied by the
- * setup app now, and this file only tells the user to go do that.
- *
- * There is deliberately no signature check here. It was there to authenticate
- * a binary that was then downloaded and executed; with the download gone, the
- * only thing a signature could protect is the truth of a notification, and
- * that cost a second release asset and a signing key nobody outside the
- * original publisher holds. The tag arrives over TLS to api.github.com, so
- * the realistic worst case is a wrong version number in a notification --
- * not code execution.
+ *   -> tag_name + assets[] (orbisRPC.elf, size, sha256 digest, https URL)
+ * If the tag is newer and auto_update_install is on, download the asset over
+ * GitHub TLS (allowlisted hosts/redirects only), verify size + ELF header +
+ * sha256 digest, back up both payload paths, then atomically replace them.
+ * Safe mode skips installing, and the last attempted tag is remembered so a
+ * bad release can never cause an update loop.
  */
 #include "updater.h"
 #include "updater_http.h"
@@ -24,6 +15,8 @@
 #include "clock.h"
 #include "jsonlite.h"
 #include "log.h"
+#include "fsutil.h"
+#include "notify.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -51,7 +44,11 @@
 #define UPD_HOST "api.github.com"
 #define UPD_DEADLINE_S 15
 #define UPD_BODY_MAX (4u*1024u*1024u)
+#define UPD_ASSET_MAX (8u*1024u*1024u)
 #define UPD_MAX_REDIRECTS 3
+#define UPD_TRIED_PATH "/data/orbisRPC/update_tried"
+#define UPD_PAYLOAD_A "/data/payloads/orbisrpcooked"
+#define UPD_PAYLOAD_B "/data/payloads/orbisRPC.elf"
 
 /* Release-channel host allowlist: only GitHub API + release infra.
  * Redirects anywhere else are refused (fail closed). */
@@ -61,6 +58,7 @@ static int upd_host_allowed(const char *host){
         "github.com",
         "uploads.github.com",
         "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
         "codeload.github.com",
         "raw.githubusercontent.com",
         NULL,
@@ -172,9 +170,9 @@ static char *https_get_once(const char *host, const char *path,
 #endif
         return NULL;
     }
-    char req[512];
+    char req[3072];
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: orbisRPC/%s\r\nConnection: close\r\n\r\n",
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: orbisRPC/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         path, host, ORBISRPC_VERSION);
     if(rl <= 0 || rl >= (int)sizeof req){ tls_free(t); return NULL; }
     if(tls_write(t, req, (size_t)rl) < 0){ tls_free(t); return NULL; }
@@ -214,7 +212,7 @@ static char *https_get_once(const char *host, const char *path,
  * redirect loops. */
 static char *https_get(const char *host, const char *path,
                        size_t cap, int *out_status, size_t *out_len){
-    char hbuf[128], pbuf[512], loc[512];
+    char hbuf[128], pbuf[2048], loc[3072];
     snprintf(hbuf, sizeof hbuf, "%s", host);
     snprintf(pbuf, sizeof pbuf, "%s", path);
     for(int i = 0; i <= UPD_MAX_REDIRECTS; i++){
@@ -314,4 +312,199 @@ int updater_check_notify(char *newer_out, size_t newer_cap){
     }
     jl_free(r);
     return found;
+}
+
+/* ---- verified self-update (install path) ------------------------------ */
+
+static void upd_set_err(char *err, size_t cap, const char *msg){
+    if(err && cap) snprintf(err, cap, "%s", msg ? msg : "");
+}
+
+/* Copy `src` to `dst`. Returns 0 on success. */
+static int upd_copy_file(const char *src, const char *dst){
+    FILE *in = fopen(src, "rb");
+    if(!in) return -1;
+    FILE *out = fopen(dst, "wb");
+    if(!out){ fclose(in); return -1; }
+    int ok = 1;
+    char buf[4096];
+    for(;;){
+        size_t n = fread(buf, 1, sizeof buf, in);
+        if(n > 0 && fwrite(buf, 1, n, out) != n){ ok = 0; break; }
+        if(n < sizeof buf){
+            if(ferror(in)) ok = 0;
+            break;
+        }
+    }
+    if(fflush(out) != 0) ok = 0;
+    if(fclose(out) != 0) ok = 0;
+    fclose(in);
+    if(ok && orbis_fsync_path(dst) != 0) ok = 0;
+    if(!ok) remove(dst);
+    return ok ? 0 : -1;
+}
+
+/* Atomic replace: write tmp, fsync, rename over target. 0 on success. */
+static int upd_stage_write(const char *target, const void *data, size_t n){
+    char tmp[256];
+    int tl = snprintf(tmp, sizeof tmp, "%s.new", target);
+    if(tl <= 0 || (size_t)tl >= sizeof tmp) return -1;
+    FILE *f = fopen(tmp, "wb");
+    if(!f) return -1;
+    int ok = (fwrite(data, 1, n, f) == n);
+    if(fflush(f) != 0) ok = 0;
+    if(fclose(f) != 0) ok = 0;
+    if(ok && orbis_fsync_path(tmp) != 0) ok = 0;
+    if(!ok){ remove(tmp); return -1; }
+    if(rename(tmp, target) != 0){ remove(tmp); return -1; }
+    return 0;
+}
+
+/* Remember tag + epoch so a failed install is not retried in a loop.
+ * Returns 1 when `tag` was attempted less than 24h ago. */
+#define UPD_RETRY_AFTER_S (24 * 3600)
+static int upd_recently_tried(const char *tag){
+    if(!tag || !tag[0]) return 0;
+    FILE *f = fopen(UPD_TRIED_PATH, "rb");
+    if(!f) return 0;
+    char line[128] = "";
+    long long ts = 0;
+    int got = (fgets(line, sizeof line, f) != NULL) &&
+              (fscanf(f, "%lld", &ts) == 1);
+    fclose(f);
+    if(!got) return 0;
+    size_t n = strlen(line);
+    while(n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
+    if(strcmp(line, tag) != 0) return 0;
+    time_t now = time(NULL);
+    if(now < (time_t)ts) return 0;
+    return (now - (time_t)ts) < UPD_RETRY_AFTER_S;
+}
+
+static void upd_mark_tried(const char *tag){
+    if(!tag || !tag[0]) return;
+    char tmp[160];
+    snprintf(tmp, sizeof tmp, "%s.new", UPD_TRIED_PATH);
+    FILE *f = fopen(tmp, "wb");
+    if(!f) return;
+    int ok = (fprintf(f, "%s\n%lld\n", tag, (long long)time(NULL)) > 0);
+    if(fclose(f) != 0) ok = 0;
+    if(ok) (void)orbis_fsync_path(tmp);
+    if(!ok || rename(tmp, UPD_TRIED_PATH) != 0) remove(tmp);
+}
+
+/* Install the verified newer release. Returns 1 when payloads were replaced
+ * (caller restarts), 0 when already current, -1 on failure/refusal. On
+ * failure nothing under /data/payloads is left modified. */
+int updater_check_install(char *newer_out, size_t newer_cap,
+                          char *err_out, size_t err_cap){
+    if(newer_out && newer_cap) newer_out[0] = 0;
+    upd_set_err(err_out, err_cap, "");
+    char path[160];
+    snprintf(path, sizeof path, "/repos/%s/releases/latest", ORBISRPC_REPO);
+    size_t rl = 0;
+    int status = 0;
+    char *js = https_get(UPD_HOST, path, 262144, &status, &rl);
+    if(!js){
+        log_msg("updater: release fetch failed (status=%d)", status);
+        upd_set_err(err_out, err_cap, "release fetch failed");
+        return -1;
+    }
+    updater_release_t rel;
+    int pr = updater_pick_elf_asset(js, rl, &rel);
+    free(js);
+    if(pr != 0){
+        log_msg("updater: no allowlisted orbisRPC.elf asset with digest");
+        upd_set_err(err_out, err_cap, "no allowlisted elf asset");
+        return -1;
+    }
+    if(updater_cmp(rel.tag, ORBISRPC_VERSION) <= 0){
+        log_msg("updater: already current (local %s, latest %s)",
+                ORBISRPC_VERSION, rel.tag);
+        return 0;
+    }
+    if(newer_out && newer_cap)
+        snprintf(newer_out, newer_cap, "%s", rel.tag);
+    if(upd_recently_tried(rel.tag)){
+        log_msg("updater: %s already attempted recently; not retrying", rel.tag);
+        upd_set_err(err_out, err_cap, "attempted recently");
+        return -1;
+    }
+    log_msg("updater: %s available (local %s); downloading",
+            rel.tag, ORBISRPC_VERSION);
+
+    const char *u = rel.url;
+    const char *h0 = u + strlen("https://");
+    const char *p0 = strchr(h0, '/');
+    if(strncmp(u, "https://", 8) != 0 || !p0){
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "bad asset url");
+        return -1;
+    }
+    char host[128];
+    size_t hl = (size_t)(p0 - h0);
+    if(hl == 0 || hl >= sizeof host){
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "bad asset host");
+        return -1;
+    }
+    memcpy(host, h0, hl); host[hl] = 0;
+    size_t alen = 0;
+    char *asset = https_get(host, p0, (size_t)UPD_ASSET_MAX, &status, &alen);
+    if(!asset){
+        log_msg("updater: asset download failed (status=%d)", status);
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "download failed");
+        return -1;
+    }
+    if(updater_verify_elf(asset, alen, rel.size, rel.digest) != 0){
+        free(asset);
+        log_msg("updater: asset failed size/ELF/digest verification");
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "verification failed");
+        return -1;
+    }
+
+    /* Verify, then back up the live payloads and replace both atomically. */
+    time_t now = time(NULL);
+    char bak_a[256], bak_b[256];
+    int have_a = (access(UPD_PAYLOAD_A, F_OK) == 0);
+    int have_b = (access(UPD_PAYLOAD_B, F_OK) == 0);
+    snprintf(bak_a, sizeof bak_a, "%s.bak-%ld", UPD_PAYLOAD_A, (long)now);
+    snprintf(bak_b, sizeof bak_b, "%s.bak-%ld", UPD_PAYLOAD_B, (long)now);
+    if(have_a && upd_copy_file(UPD_PAYLOAD_A, bak_a) != 0){
+        free(asset);
+        log_msg("updater: backup failed for %s; live kept", UPD_PAYLOAD_A);
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "backup failed");
+        return -1;
+    }
+    if(have_b && upd_copy_file(UPD_PAYLOAD_B, bak_b) != 0){
+        remove(bak_a);
+        free(asset);
+        log_msg("updater: backup failed for %s; live kept", UPD_PAYLOAD_B);
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "backup failed");
+        return -1;
+    }
+    int a_ok = 1, b_ok = 1;
+    if(have_a && upd_stage_write(UPD_PAYLOAD_A, asset, alen) != 0) a_ok = 0;
+    if(a_ok && have_b && upd_stage_write(UPD_PAYLOAD_B, asset, alen) != 0){
+        b_ok = 0;
+        if(have_a){
+            /* restore first payload from backup; ignore failure (backup kept) */
+            (void)upd_copy_file(bak_a, UPD_PAYLOAD_A);
+        }
+    }
+    if(!a_ok || !b_ok){
+        free(asset);
+        log_msg("updater: payload stage failed; backup kept");
+        upd_mark_tried(rel.tag);
+        upd_set_err(err_out, err_cap, "stage failed");
+        return -1;
+    }
+    free(asset);
+    upd_mark_tried(rel.tag);
+    log_msg("updater: installed %s (%zu bytes, verified sha256)", rel.tag, alen);
+    return 1;
 }

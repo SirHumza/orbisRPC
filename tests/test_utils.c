@@ -1,7 +1,6 @@
 #include "../orbisrpc/jsonlite.h"
 #include "../orbisrpc/b64.h"
 #include "../orbisrpc/tmdb_crypto.h"
-#include "../orbisrpc/sfo.h"
 #include "../orbisrpc/updater.h"
 #include "../orbisrpc/art.h"
 #include "../orbisrpc/health.h"
@@ -18,6 +17,9 @@
 #include "../orbisrpc/pkgzone.h"
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/fw.h"
+#include "../orbisrpc/status.h"
+#include "../orbisrpc/stats.h"
+#include <mbedtls/sha256.h>
 #include "../orbisrpc/ws.h"
 #include "../orbisrpc/lock.h"
 #include "../orbisrpc/jsonstr.h"
@@ -548,42 +550,151 @@ static void test_json_hostile(void) {
     big[70] = 0;
     assert(jl_parse(big, 70) == NULL);
 }
-static void test_sfo(void) {
-    /* minimal synthetic param.sfo: header + 1 entry (TITLE="Terraria") */
-    unsigned char sfo[128];
-    char out[64];
-    memset(sfo, 0, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[4]=0x01; sfo[5]=0x02;
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;   /* keys@36 data@48 */
-    sfo[20]=0; sfo[21]=0; sfo[22]=0x04; sfo[23]=0; /* key_off=0 fmt=0x0004 */
-    sfo[24]=9; sfo[28]=16; sfo[32]=0;   /* len=9 max=16 data_off=0 */
-    memcpy(sfo+36, "TITLE", 6);
-    memcpy(sfo+48, "Terraria", 9);
-    assert(sfo_title(sfo, 64, out, sizeof out) == 0);
-    assert(strcmp(out, "Terraria") == 0);
-    /* malformed: bad magic, truncated, insane count, OOB offsets */
-    unsigned char bad[64];
-    memset(bad, 0, sizeof bad);
-    assert(sfo_title(bad, sizeof bad, out, sizeof out) != 0);
-    assert(sfo_title(sfo, 10, out, sizeof out) != 0);
-    sfo[16]=200; /* count overflow */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[16]=1; sfo[8]=200; /* key_off OOB */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[8]=36;
-    /* tiny output buffer still safe */
-    assert(sfo_title(sfo, 64, out, 4) == 0);
-    assert(out[3] == 0);
-    /* unterminated key region: must fail, not read OOB */
-    memset(sfo, 0x41, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;
-    sfo[20]=0; sfo[22]=0x04; sfo[24]=9; sfo[28]=16; sfo[32]=0;
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    /* appmeta helper rejects malformed ids before touching the filesystem */
-    assert(sfo_appmeta_title("bad", out, sizeof out) != 0);
-    assert(sfo_appmeta_title(NULL, out, sizeof out) != 0);
+static void test_upgrades(void){
+    /* TMDB category parsing (media classification source of truth) */
+    {
+        const char *body = "{\"category\":\"gde\",\"names\":[{\"name\":\"YouTube\"}],"
+                           "\"icons\":[{\"icon\":\"http://example.invalid/i.png\"}]}";
+        char nm[64], ic[128], cat[8];
+        assert(tmdb_parse_ex(body, strlen(body), nm, sizeof nm, ic, sizeof ic,
+                             cat, sizeof cat) == 0);
+        assert(strcmp(nm, "YouTube") == 0);
+        assert(strcmp(cat, "gde") == 0);
+        assert(tmdb_parse(body, strlen(body), nm, sizeof nm, ic, sizeof ic) == 0);
+    }
+    /* custom.json per-title presence overrides */
+    {
+        const char *body =
+            "[{\"id\":\"CUSA99999\",\"name\":\"First\",\"cover\":\"https://x/a.png\"},"
+            "{\"id\":\"CUSA00265\",\"name\":\"Minecraft\",\"cover\":\"https://x/m.png\","
+            "\"details\":\"Building with %name%\",\"state\":\"Firmware %fw%\","
+            "\"template\":\"Playing %name%\"}]";
+        custom_entry_t e;
+        assert(custom_extract_full(body, strlen(body),
+                                   "\"id\":\"CUSA00265\"", &e) == 1);
+        assert(strcmp(e.name, "Minecraft") == 0);
+        assert(strcmp(e.details, "Building with %name%") == 0);
+        assert(strcmp(e.state, "Firmware %fw%") == 0);
+        assert(strcmp(e.tmpl, "Playing %name%") == 0);
+        assert(custom_extract_full(body, strlen(body),
+                                   "\"id\":\"CUSA99999\"", &e) == 1);
+        assert(e.details[0] == 0 && e.state[0] == 0 && e.tmpl[0] == 0);
+        assert(custom_lookup_local("CUSA00265", &e) != 0); /* host: no disk cache */
+    }
+    /* Release JSON asset picker: allowlisted https github asset only */
+    {
+        const char *good =
+            "{\"tag_name\":\"v9.9\",\"assets\":["
+            "{\"name\":\"setup.pkg\",\"browser_download_url\":\"https://evil.invalid/x\","
+            "\"size\":100,\"digest\":\"sha256:zz\"},"
+            "{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"https://github.com/SirHumza/orbisRPC/releases/download/v9.9/orbisRPC.elf\","
+            "\"size\":300000,\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}";
+        updater_release_t rel;
+        assert(updater_pick_elf_asset(good, strlen(good), &rel) == 0);
+        assert(strcmp(rel.tag, "v9.9") == 0);
+        assert(rel.size == 300000);
+        assert(strstr(rel.url, "github.com/SirHumza/orbisRPC") != NULL);
+        const char *bad =
+            "{\"tag_name\":\"v9.9\",\"assets\":[{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"http://github.com/x/orbisRPC.elf\","
+            "\"size\":300000,\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}";
+        assert(updater_pick_elf_asset(bad, strlen(bad), &rel) != 0);
+        const char *nodig =
+            "{\"tag_name\":\"v9.9\",\"assets\":[{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"https://github.com/x/orbisRPC.elf\","
+            "\"size\":300000}]}";
+        assert(updater_pick_elf_asset(nodig, strlen(nodig), &rel) != 0);
+    }
+    /* ELF + size + sha256 verification */
+    {
+        size_t n = 300000;
+        unsigned char *elf = (unsigned char *)calloc(1, n);
+        assert(elf);
+        elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F';
+        elf[4]=2; elf[5]=1; elf[16]=3; elf[18]=62; /* ELF64 LE ET_DYN x86-64 */
+        unsigned char d[32];
+        mbedtls_sha256(elf, n, d, 0);
+        char dig[80] = "sha256:";
+        for(int i = 0; i < 32; i++) snprintf(dig + 7 + 2*i, 3, "%02x", d[i]);
+        assert(updater_verify_elf(elf, n, n, dig) == 0);
+        assert(updater_verify_elf(elf, n, n + 1, dig) != 0);
+        dig[10] = dig[10] == '0' ? '1' : '0';
+        assert(updater_verify_elf(elf, n, n, dig) != 0);
+        elf[0] = 0;
+        assert(updater_verify_elf(elf, n, n, "sha256:0000000000000000000000000000000000000000000000000000000000000000") != 0);
+        free(elf);
+    }
+    /* status.json schema: no token field, stable keys, atomic write */
+    {
+        status_info_t st;
+        memset(&st, 0, sizeof st);
+        snprintf(st.build, sizeof st.build, "1.1");
+        st.connected = 1; st.token_rejected = 0; st.posts = 3;
+        st.uptime_s = 42;
+        snprintf(st.current_title, sizeof st.current_title, "CUSA00265");
+        snprintf(st.current_name, sizeof st.current_name, "Minecraft");
+        snprintf(st.token_hash, sizeof st.token_hash, "0123456789abcdef");
+        char *js = status_render_json(&st);
+        assert(js);
+        assert(strstr(js, "\"schema_version\":1") != NULL);
+        assert(strstr(js, "\"connected\":true") != NULL);
+        assert(strstr(js, "CUSA00265") != NULL);
+        assert(strstr(js, "\"token\"") == NULL);
+        assert(strstr(js, "\"token_hash\":\"0123456789abcdef\"") != NULL);
+        free(js);
+        assert(status_write("/tmp/orbisrpc-status-test.json", &st) == 0);
+        FILE *f = fopen("/tmp/orbisrpc-status-test.json", "rb");
+        assert(f);
+        char buf[1024];
+        size_t rd = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[rd] = 0;
+        assert(strstr(buf, "Minecraft") != NULL);
+        remove("/tmp/orbisrpc-status-test.json");
+    }
+    /* stats ledger aggregation */
+    {
+        stats_t s;
+        stats_init(&s);
+        char id[STATS_ID_CAP], nm[STATS_NAME_CAP];
+        uint64_t sec = 0;
+        assert(stats_parse_line("CUSA00265 Minecraft 120\n", 24, id, sizeof id,
+                                nm, sizeof nm, &sec) == 0);
+        assert(strcmp(id, "CUSA00265") == 0);
+        assert(strcmp(nm, "Minecraft") == 0);
+        assert(sec == 120);
+        assert(stats_parse_line("CUSA00265 The Last of Us 60", 27, id, sizeof id,
+                                nm, sizeof nm, &sec) == 0);
+        assert(strcmp(nm, "The Last of Us") == 0 && sec == 60);
+        assert(stats_parse_line("bad line no seconds", 19, id, sizeof id,
+                                nm, sizeof nm, &sec) != 0);
+        const char *body = "CUSA00265 Minecraft 120\n"
+                           "CUSA00265 Minecraft 30\n"
+                           "CUSA01015 YouTube 45\n"
+                           "garbage\n";
+        assert(stats_parse_body(&s, body, strlen(body)) == 3);
+        assert(s.sessions == 3);
+        assert(s.total_seconds == 195);
+        assert(s.n_titles == 2);
+        assert(strcmp(s.titles[0].id, "CUSA00265") == 0);
+        assert(s.titles[0].seconds == 150 && s.titles[0].sessions == 2);
+        assert(strcmp(s.last_id, "CUSA01015") == 0);
+        assert(s.last_seconds == 45);
+        char *js = stats_render_json(&s);
+        assert(js);
+        assert(strstr(js, "\"total_seconds\":195") != NULL);
+        assert(strstr(js, "\"sessions\":3") != NULL);
+        assert(strstr(js, "\"last\":{") != NULL);
+        free(js);
+    }
+    /* new config keys: defaults + round-trip via cfg_defaults */
+    {
+        cfg_t c;
+        cfg_defaults(&c);
+        assert(c.auto_update_install == 1);
+        assert(strstr(c.cover_url_template, "{TID}") != NULL);
+    }
 }
 
 static void test_tmdb(void) {
@@ -974,7 +1085,7 @@ static void test_discord_presence_coalescing(void){
     test_ws_recv_idle = 1;
     test_ws_send_calls = 0;
     for(int i = 0; i < 5; i++) assert(discord_clear_presence(&d) == 0);
-    /* 6th falls outside the 5-per-20s window: accepted but queued (1). */
+    /* 6th falls outside the 5-per-60s window: accepted but queued (1). */
     assert(discord_clear_presence(&d) == 1);
     assert(test_ws_send_calls == 5);
     assert(d.pending_presence_len > 0);
@@ -984,7 +1095,7 @@ static void test_discord_presence_coalescing(void){
     assert(d.pending_presence_len > 0);
     assert(strstr(d.pending_presence, "\"name\":\"Game\"") != NULL);
     assert(strstr(d.pending_presence, "\"activities\":[]") == NULL);
-    for(size_t i = 0; i < 5; i++) d.presence_sent_at[i] = now - 21;
+    for(size_t i = 0; i < 5; i++) d.presence_sent_at[i] = now - 61;
     assert(discord_tick(&d) == 0);
     assert(test_ws_send_calls == 6);
     assert(d.pending_presence_len == 0);
@@ -1391,6 +1502,7 @@ static void test_gamecache(void) {
     gamecache_reset();
 }
 
+
 /* --- firmware version normalisation ---------------------------------
  * The presence card shows this string, so a bad trim is user-visible.
  * Sony packs the minor as three digits with a trailing sub-patch zero,
@@ -1728,7 +1840,7 @@ int main(void) {
     test_ws_env_early_report();
     test_json_oom_safe();
     test_json_hostile();
-    test_sfo();
+    test_upgrades();
     test_tmdb();
     test_updater();
     test_base64();

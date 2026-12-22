@@ -63,15 +63,17 @@ about it, so a game underneath keeps showing. Exception: with
 | Key | Default | Meaning |
 |---|---|---|
 | `poll_interval_s` | `12` | Detection cadence (clamped 5–300). |
-| `pkgzone_enabled` | `true` | Homebrew **cover** URL (`https://pkg-zone.com/images/<TID>/cover.png`) and, when a title's local param.sfo is unreadable, ask pkg-zone.com for its name. Sends the title id to pkg-zone via Discord's external-assets fetch; one boolean away from off. Retail titles never reach it. |
-| `local param.sfo` | always on | Every installed app has `/system_data/priv/appmeta/<TID>/param.sfo` on the console. Homebrew names come from its `TITLE` field automatically — no manual `custom.json` entry needed — and retail titles fall back to it when TMDB is unreachable/offline. |
+| `pkgzone_enabled` | `true` | Homebrew lookup: ask pkg-zone.com for name/cover (and enables the `cover_url_template` fallback). Sends the title id to pkg-zone via Discord's external-assets fetch; one boolean away from off. Retail titles resolve through Sony TMDB first and only reach pkg-zone/custom on failure. |
 | `retro_enabled` | `true` | PS1/PS2/PSP names + covers from the retro indexes. |
 | `art_base_url` | project icon pack | Per-title art source, resolved through Discord's `mp:` proxy at post time. |
 | `large_art` / `small_art` / `browser_art` | project logos | Fallback artwork (large falls back to `home_art`, small to large). Raw `https` only renders via the `mp:` proxy — a typo here blanks the tile, nothing else. |
 | `asset_idle` / `asset_playing` | empty | Uploaded Discord asset keys. A key needs no network; empty means the URLs above get used. |
 | `home_art` | project logo | Legacy idle-tile fallback (predates `large_art`). |
-| `custom_enabled` | `true` | Community `config/custom.json` fallback for titles nothing else resolved (currently 42 entries, including issue #37 submissions). Cached on disk for a day. |
-| `auto_update` | `1` | Once-per-boot update **check**; only raises a notification. The setup app installs updates. |
+| `custom_enabled` | `true` | Community `config/custom.json` fallback for titles nothing else resolved (currently 42 entries, including issue #37 submissions). Cached on disk for a day. Entries may also set optional `details`, `state` and `template` presence overrides for that title. |
+| `pkgzone_enabled` | `true` | Homebrew pkg-zone lookup/cover when true. Also gates `cover_url_template` (below). |
+| `cover_url_template` | `https://pkg-zone.com/images/{TID}/cover.png` | Cover fallback for any named title with no cover: `{TID}` uppercase / `{tid}` lowercase. Only used while `pkgzone_enabled` is on. |
+| `auto_update` | `1` | Once-per-boot release check. |
+| `auto_update_install` | `true` | With `auto_update` on: install a verified newer `orbisRPC.elf` release (allowlisted GitHub asset, size + ELF header + `sha256:` digest check, timestamped `.bak-*` backups, atomic replace of both payload paths) and reload. `false` keeps check-and-notify only. Safe mode always skips. A failed tag is not retried for 24 h. |
 | `debug` | `false` | Verbose per-poll logging. |
 
 ## Self-learned state (daemon-written, don't hand-edit)
@@ -81,3 +83,14 @@ about it, so a game underneath keeps showing. Exception: with
   title forever.
 - `session.json` / `playtime.log` — resume window (10 min, cross-restart)
   and the playtime ledger.
+- `status.json` — owner-only receipt: build, connected, token_rejected
+  (close 4004 parked), posts/reconnects/failed_connects, uptime, current
+  title/name/session start, 16-hex token fingerprint (never the token),
+  update state and last error.
+- `stats.json` — per-title playtime totals (top 16) and last session,
+  aggregated from `playtime.log` + `playtime.log.1`.
+- `custom_cache.json` — 24 h on-disk copy of `config/custom.json`.
+- `update_tried` — last attempted release tag + time (24 h failed-version
+  backoff).
+- Payload backups: `/data/payloads/orbisrpcooked.bak-<epoch>` and
+  `/data/payloads/orbisRPC.elf.bak-<epoch>` (kept after an update).

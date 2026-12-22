@@ -221,13 +221,15 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
      * Chromium-style Origin, no default port suffix on Host. Do NOT
      * advertise permessage-deflate: the frame parser reads raw text frames,
      * and a negotiated extension would make the gateway compress them. */
-    char req[640]; int n=snprintf(req,sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    char req[768]; int n=snprintf(req,sizeof req,
+        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\n"
+        "Pragma: no-cache\r\nCache-Control: no-cache\r\n"
         "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36\r\n"
+        "Upgrade: websocket\r\nOrigin: https://discord.com\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
         "Accept-Language: en-GB,en;q=0.9\r\n"
-        "Origin: https://discord.com\r\n"
-        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "Sec-WebSocket-Key: %s\r\n\r\n",
         resource?resource:"/", host, key);
     if(n < 0 || (size_t)n >= sizeof req){
         log_msg("ws: handshake request too long");

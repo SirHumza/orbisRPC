@@ -43,6 +43,11 @@ typedef struct {
     int show_homebrew;   /* 0: pkg-zone homebrew not posted; retro is
                               * deliberately unaffected (see is_homebrew_id) */
     int auto_update;       /* check GitHub releases once per boot, stage newer */
+    int auto_update_install; /* install a verified newer release (digest + ELF +
+                              * backup + safe-mode skip); 0 = check/notify only */
+    char cover_url_template[256]; /* optional art fallback for named titles with
+                                   * no cover: {TID} uppercase / {tid} lowercase;
+                                   * only used while pkgzone_enabled is on. */
     int debug;             /* verbose debug logging (per-poll detail, no secrets) */
     int poll_interval_s;   /* game-check cadence */
     int presence_reconcile_s; /* re-post the current presence every N seconds

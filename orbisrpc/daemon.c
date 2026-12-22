@@ -25,6 +25,9 @@
 #include "art.h"
 #include "template.h"
 #include "gwstate.h"
+#include "custom.h"
+#include "status.h"
+#include "stats.h"
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +126,56 @@ static int s_gw_dirty = 0;
 
 /* Shown when the gateway closes with 4004 (token rejected). */
 #define TOKEN_REJECTED_MSG "Discord rejected login - check account recovery prompts"
+
+/* Status receipt + health counters shared with status_flush(). Kept at file
+ * scope so every transition (connect, presence, reconcile, 4004) can refresh
+ * status.json without threading a dozen locals through each branch. */
+static int64_t g_boot_mono = 0;
+static unsigned n_posts = 0, n_reconnects = 0;
+static int conn_fails = 0;
+static int g_connected = 0;
+static int g_token_rejected = 0;
+static char g_update_state[STATUS_UPDATE_CAP] = "";
+static char g_last_error[STATUS_ERROR_CAP] = "";
+static int64_t g_status_written = 0;
+
+/* Non-reversible fingerprint for status.json: never the token itself. */
+static void status_hash_token(const char *tok, char *out, size_t cap){
+    uint64_t h = 1469598103934665603ULL;
+    for(const unsigned char *p = (const unsigned char *)(tok ? tok : ""); *p; p++){
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    snprintf(out, cap, "%016llx", (unsigned long long)h);
+}
+
+static void status_flush(int force){
+    int64_t now = orbis_mono_s();
+    if(!force && g_status_written && now - g_status_written < 30) return;
+    g_status_written = now;
+    status_info_t st;
+    memset(&st, 0, sizeof st);
+    snprintf(st.build, sizeof st.build, "%s", ORBISRPC_VERSION);
+    st.connected = g_connected;
+    st.token_rejected = g_token_rejected;
+    st.auto_update = g_cfg.auto_update;
+    st.auto_update_install = g_cfg.auto_update_install;
+    st.posts = n_posts;
+    st.reconnects = n_reconnects;
+    st.failed_connects = conn_fails;
+    st.uptime_s = g_boot_mono > 0 ? now - g_boot_mono : 0;
+    if(st.uptime_s < 0) st.uptime_s = 0;
+    if(s_sess.active && s_sess.last[0]){
+        snprintf(st.current_title, sizeof st.current_title, "%s", s_sess.sess_tid);
+        snprintf(st.current_name, sizeof st.current_name, "%s", s_sess.last);
+        st.session_started = s_sess.started;
+    }
+    status_hash_token(g_cfg.token, st.token_hash, sizeof st.token_hash);
+    snprintf(st.update_state, sizeof st.update_state, "%s", g_update_state);
+    snprintf(st.last_error, sizeof st.last_error, "%s", g_last_error);
+    if(status_write(STATUS_PATH, &st) != 0)
+        log_dbg("status: write failed");
+}
 
 /* Read the console firmware once per presence build. */
 static void current_fw(char *out, size_t cap){
@@ -409,6 +462,8 @@ static void ledger_append(const char *tid, const char *name,
     fprintf(f, "%s %s %lld\n", tid, (name && name[0]) ? name : "?",
             (long long)(ended - started));
     fclose(f);
+    /* Refresh stats.json from both ledger generations (bounded 64KB x2). */
+    (void)stats_write(STATS_PATH);
 }
 
 /* Deterministic jitter ±20% without RNG state: hash of mono time and a
@@ -450,6 +505,11 @@ int daemon_run(void){
      * s_stop is deliberately NOT cleared: a stop requested while the
      * supervisor was backing off must stick. */
     daemon_sess_reset(&s_sess);
+    g_boot_mono = orbis_mono_s();
+    n_posts = 0; n_reconnects = 0; conn_fails = 0;
+    g_connected = 0; g_token_rejected = 0;
+    g_update_state[0] = 0; g_last_error[0] = 0;
+    g_status_written = 0;
     s_in_settings = s_in_browser = -1;
     s_settings_posted = s_browser_posted = 0;
     memset(&s_dc, 0, sizeof s_dc);
@@ -534,30 +594,70 @@ int daemon_run(void){
         return 1;
     }
 
-    /* Update check once per boot, before first connect. Never fatal. Does not
-     * download or install anything; only notifies when a newer release
-     * exists, so the user can run the setup app. */
+    /* Update check once per boot, before first connect. Never fatal.
+     * auto_update_install=1 downloads + verifies the allowlisted ELF asset
+     * (size, ELF header, release sha256 digest), backs up both payloads and
+     * atomically replaces them, then exits for a clean relaunch. With
+     * auto_update_install=0 this stays check-only and just notifies. */
     if(g_cfg.auto_update && !safe_mode){
-        /* Update CHECK only. Nothing is downloaded or installed here -- the
-         * setup app applies updates. A verified newer release just raises a
-         * notification so the user knows to run it. */
         char newer[32] = "";
-        int ur = updater_check_notify(newer, sizeof newer);
-        if(ur > 0){
-            char msg[96];
-            snprintf(msg, sizeof msg,
-                     "Update %s available - use setup app to update", newer);
-            notify_once_boot("update", msg);
-            log_msg("updater: notification sent for %s (local %s)",
-                    newer, ORBISRPC_VERSION);
+        if(g_cfg.auto_update_install){
+            char uerr[64] = "";
+            int ur = updater_check_install(newer, sizeof newer, uerr, sizeof uerr);
+            if(ur > 0){
+                snprintf(g_update_state, sizeof g_update_state,
+                         "installed %s", newer);
+                char msg[96];
+                snprintf(msg, sizeof msg, "Updated to %s - restarting", newer);
+                notify_once_boot("update", msg);
+                log_msg("updater: installed %s (local %s); restarting payload",
+                        newer, ORBISRPC_VERSION);
+                status_flush(1);
+                lock_release();
+                memset(g_cfg.token, 0, sizeof g_cfg.token);
+                gw_state_defaults(&s_gw);
+                s_gw_loaded = 0;
+                health_mark_clean();
+                log_close();
+                return 2;
+            } else if(ur < 0){
+                snprintf(g_update_state, sizeof g_update_state,
+                         "failed: %s", uerr[0] ? uerr : "unknown");
+                log_msg("updater: install skipped/failed (%s)", uerr);
+            } else {
+                snprintf(g_update_state, sizeof g_update_state, "current");
+                log_msg("updater: already current (local %s)", ORBISRPC_VERSION);
+            }
         } else {
-            log_msg("updater: %s (local %s)",
-                    ur == 0 ? "already current" : "check failed",
-                    ORBISRPC_VERSION);
+            int ur = updater_check_notify(newer, sizeof newer);
+            if(ur > 0){
+                snprintf(g_update_state, sizeof g_update_state,
+                         "available %s", newer);
+                char msg[96];
+                snprintf(msg, sizeof msg,
+                         "Update %s available - install via setup app", newer);
+                notify_once_boot("update", msg);
+                log_msg("updater: notification sent for %s (local %s)",
+                        newer, ORBISRPC_VERSION);
+            } else {
+                snprintf(g_update_state, sizeof g_update_state, "%s",
+                         ur == 0 ? "current" : "check failed");
+                log_msg("updater: %s (local %s)",
+                        ur == 0 ? "already current" : "check failed",
+                        ORBISRPC_VERSION);
+            }
         }
     } else if(safe_mode){
         log_msg("updater: skipped (safe mode)");
+        snprintf(g_update_state, sizeof g_update_state, "skipped (safe mode)");
     }
+    /* Refresh the community custom list once per boot (local cache is 24h
+     * fresh; this only fetches when missing/stale). Presence overrides are
+     * looked up locally so a network stall can never delay heartbeats. */
+    custom_prefetch();
+    /* Stats ledger summary is refreshed at boot and after every session. */
+    (void)stats_write(STATS_PATH);
+    status_flush(1);
 
     int base_poll = g_cfg.poll_interval_s;
     if(base_poll < 5) base_poll = 5;
@@ -566,7 +666,6 @@ int daemon_run(void){
      * cap 60s for the first 10 consecutive failures, then 10-minute
      * cadence (quiet persistence, never exit). Success resets. */
     int backoff = base_poll;
-    int conn_fails = 0;
     char rejected_token[sizeof g_cfg.token] = {0};
     unsigned jctr = 0;
     /* "Connected to Discord" policy: once on the first successful connect,
@@ -579,9 +678,9 @@ int daemon_run(void){
      * discord_connect -- counts as "we could not reach Discord". */
     int announced_connected = 0;
     int connect_failed_since_ok = 0;
-    /* Health metrics (hourly HEALTH line). */
-    int64_t boot_mono = orbis_mono_s();
-    unsigned n_posts = 0, n_reconnects = 0;
+    /* Health metrics (hourly HEALTH line). Counters live at file scope so
+     * status_flush() reports them too. */
+    int64_t boot_mono = g_boot_mono;
     int64_t last_health = 0;
     int exit_code = 0, gw_fatal = 0;
     for(;;){ /* outer: connect cycles with backoff
@@ -617,6 +716,8 @@ int daemon_run(void){
         }
         if(rejected_token[0]) memset(rejected_token, 0, sizeof rejected_token);
         const char *qos_for_token = gw_state_qos_for_token(&s_gw, g_cfg.token);
+        g_connected = 0;
+        g_token_rejected = 0;
         int rc = discord_connect(&s_dc, g_cfg.token, qos_for_token,
                                  s_gw.installation_id);
         if(rc == -2){
@@ -624,9 +725,15 @@ int daemon_run(void){
              * credential the gateway has explicitly rejected. */
             snprintf(rejected_token, sizeof rejected_token, "%s", g_cfg.token);
             discord_clear_credentials(&s_dc);
+            g_token_rejected = 1;
+            snprintf(g_last_error, sizeof g_last_error,
+                     "token rejected (close 4004)");
+            status_flush(1);
             log_msg("WARN: token rejected by gateway (close 4004). "
                     "Update \"token\" in %s to retry", CFG_PATH);
             notify_throttled("token4004", TOKEN_REJECTED_MSG, 300);
+            notify_once_boot("token4004_persist",
+                             "Discord token rejected - update config.json");
             connect_failed_since_ok = 1;
             if(sleep_stop(base_poll)) break;
             continue;
@@ -653,15 +760,25 @@ int daemon_run(void){
              * notification here fires every 13s and then every minute. */
             notify_throttled("connect", "Cannot reach Discord - retrying", 300);
             connect_failed_since_ok = 1;
-            if(rc == -4)
+            if(rc == -4){
                 log_msg("gateway rate limited (close 4008); retry in %ds", wait);
-            else
+                snprintf(g_last_error, sizeof g_last_error,
+                         "rate limited (close 4008)");
+            } else {
                 log_msg("gateway connect failed (attempt %d); retry in %ds",
                         conn_fails, wait);
+                snprintf(g_last_error, sizeof g_last_error,
+                         "connect failed (attempt %d)", conn_fails);
+            }
+            status_flush(1);
             if(sleep_stop(wait)) break;
             continue;
         }
         persist_gateway_credentials();
+        g_connected = 1;
+        g_token_rejected = 0;
+        g_last_error[0] = 0;
+        status_flush(1);
         if(!announced_connected || connect_failed_since_ok){
             notify_show("Connected to Discord");
             announced_connected = 1;
@@ -769,7 +886,16 @@ int daemon_run(void){
                     int recon_s = g_cfg.presence_reconcile_s;
                     if(recon_s > 0){
                         if(s_sess.last_reconcile == 0) s_sess.last_reconcile = now;
-                        if(now - s_sess.last_reconcile >= (int64_t)recon_s){
+                        /* Human-like +/-10% jitter derived from the last
+                         * reconcile time so the heal cadence is not a strict
+                         * metronome, while staying bounded and deterministic
+                         * within a session. */
+                        unsigned h = (unsigned)s_sess.last_reconcile * 2654435761u;
+                        int span = recon_s / 5;
+                        int jit = span > 0 ? (int)((h >> 16) % (unsigned)(span + 1)) - span / 2 : 0;
+                        int64_t due = (int64_t)recon_s + jit;
+                        if(due < 1) due = 1;
+                        if(now - s_sess.last_reconcile >= due){
                             s_sess.last_reconcile = now;
                             if(s_sess.active && s_sess.last[0]) need_post = 1;
                             else s_sess.home_posted = 0;
@@ -777,6 +903,8 @@ int daemon_run(void){
                         }
                     }
                 }
+                /* Periodic local status receipt (throttled inside). */
+                status_flush(0);
                 /* Hourly health metrics: uptime, posts, reconnects, fails. */
                 if(now - last_health >= 3600){
                     last_health = now;
@@ -970,13 +1098,33 @@ int daemon_run(void){
                     }
                     if(need_post){
                         /* name / details / state: what is playing, where it
-                         * is, and the firmware. */
+                         * is, and the firmware. Per-title presence overrides
+                         * (config/custom.json details/state/template) win
+                         * when present; template expands %tokens%. */
                         char gst[160], gdet[160];
-                        firmware_state_line(gst, sizeof gst, s_sess.last,
-                                            s_sess.sess_tid);
+                        custom_entry_t ce;
+                        int have_ce = (custom_lookup_local(s_sess.sess_tid, &ce) == 0);
+                        char cstate[160] = "", cdet[160] = "";
+                        if(have_ce){
+                            char fw[16];
+                            current_fw(fw, sizeof fw);
+                            if(ce.tmpl[0])
+                                expand_presence(cdet, sizeof cdet, ce.tmpl,
+                                                s_sess.last, s_sess.sess_tid, fw);
+                            else if(ce.details[0])
+                                expand_presence(cdet, sizeof cdet, ce.details,
+                                                s_sess.last, s_sess.sess_tid, fw);
+                            if(ce.state[0])
+                                expand_presence(cstate, sizeof cstate, ce.state,
+                                                s_sess.last, s_sess.sess_tid, fw);
+                        }
+                        if(cstate[0]) snprintf(gst, sizeof gst, "%s", cstate);
+                        else firmware_state_line(gst, sizeof gst, s_sess.last,
+                                                 s_sess.sess_tid);
                         const char *state = gst[0] ? gst : NULL;
-                        details_for_game(s_sess.sess_tid, s_sess.last,
-                                         gdet, sizeof gdet);
+                        if(cdet[0]) snprintf(gdet, sizeof gdet, "%s", cdet);
+                        else details_for_game(s_sess.sess_tid, s_sess.last,
+                                              gdet, sizeof gdet);
                         const char *details = gdet;
                         const char *tart = detect_last_art();
                         /* Playback queue of one: only clear need_post after
@@ -1051,6 +1199,11 @@ int daemon_run(void){
                 if(tr == -2){
                 /* Token rejected mid-session: wait for a credential change. */
                 snprintf(rejected_token, sizeof rejected_token, "%s", g_cfg.token);
+                g_connected = 0;
+                g_token_rejected = 1;
+                snprintf(g_last_error, sizeof g_last_error,
+                         "token rejected (close 4004)");
+                status_flush(1);
                 log_msg("WARN: token rejected (close 4004). Update %s to retry", CFG_PATH);
                 notify_throttled("token4004", TOKEN_REJECTED_MSG, 300);
                 ws_close(&s_dc.ws);
@@ -1059,6 +1212,9 @@ int daemon_run(void){
             }
             if(tr == -3){
                 int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
+                g_connected = 0;
+                snprintf(g_last_error, sizeof g_last_error, "invalid session");
+                status_flush(1);
                 log_msg("invalid session; fresh identify (attempt %d) in %ds",
                         conn_fails, wait);
                 ws_close(&s_dc.ws);
@@ -1067,6 +1223,10 @@ int daemon_run(void){
                 break;
             }
             if(tr == -5){
+                g_connected = 0;
+                snprintf(g_last_error, sizeof g_last_error,
+                         "gateway rejected client configuration");
+                status_flush(1);
                 log_msg("FATAL: gateway rejected client configuration mid-session (close 4010-4014); stopping");
                 notify_throttled("gwfatal", "Discord rejected orbisRPC (protocol error)", 300);
                 ws_close(&s_dc.ws);
@@ -1077,11 +1237,18 @@ int daemon_run(void){
             if(tr != 0){
                 int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
                 if(tr == -4 && wait < 60) wait = 60; /* 4008 rate limit */
-                if(tr == -4)
+                g_connected = 0;
+                if(tr == -4){
+                    snprintf(g_last_error, sizeof g_last_error,
+                             "rate limited (close 4008)");
                     log_msg("gateway rate limited (close 4008); reconnecting in %ds", wait);
-                else
+                } else {
+                    snprintf(g_last_error, sizeof g_last_error,
+                             "gateway dropped (attempt %d)", conn_fails);
                     log_msg("gateway dropped (attempt %d); reconnecting in %ds",
                             conn_fails, wait);
+                }
+                status_flush(1);
                 ws_close(&s_dc.ws);
                 pres_set(&s_sess.pres, PS_NONE);
                 if(sleep_stop(wait)) break;
@@ -1093,11 +1260,14 @@ int daemon_run(void){
         if(s_stop && s_dc.connected) discord_clear_presence(&s_dc);
         discord_clear_credentials(&s_dc);
         ws_close(&s_dc.ws);
+        if(g_connected){ g_connected = 0; status_flush(1); }
     }
     /* Session file already reflects the live session (saved on every
      * transition), so shutdown is: clear presence (above), release the
      * lock so a successor starts immediately, close the log. */
     lock_release();
+    g_connected = 0;
+    status_flush(1); /* before zeroing token: hash must identify the saved token */
     memset(g_cfg.token, 0, sizeof g_cfg.token);
     memset(rejected_token, 0, sizeof rejected_token);
     memset(s_pending_rotated, 0, sizeof s_pending_rotated);

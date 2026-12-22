@@ -7,14 +7,12 @@
  * unknown. A failed or unknown read must hold position, never clear
  * presence. The host build uses detect_foreground_active().
  *
- * Title naming chain (shared by detect_current_game and
+ * Title naming chain (v1.1, shared by detect_current_game and
  * detect_name_for_title): config titles -> games_cache.json -> retro /
- * local param.sfo (homebrew) / TMDB / local param.sfo (retail fallback) /
- * pkgzone / community custom.json. Local param.sfo in appmeta names EVERY
- * installed app with no manual list, so arbitrary homebrew works offline;
- * pkg-zone's deterministic cover URL is paired with it when enabled. Fresh
- * resolves are persisted to games_cache.json. The raw TITLEID is the
- * last-resort display fallback.
+ * pkgzone / Sony TMDB / community custom.json. Fresh resolves are persisted
+ * to games_cache.json. The raw TITLEID is the last-resort display fallback.
+ * Media apps are classified from the known IDs plus the TMDB category
+ * (gde = video, gdn = music), never from local param.sfo metadata.
  *
  * Settings / browser screen state is read from the kernel scene log
  * (kern.msgbuf OnFocusActiveSceneChanged), best-effort.
@@ -28,7 +26,6 @@
 #include "pkgzone.h"
 #include "gamecache.h"
 #include "custom.h"
-#include "sfo.h"
 #ifdef ORBISRPC_SDK_PAYLOAD
 /* Payload-SDK build: dlopen/dlsym come from the SDK libc (dlfcn);
  * there is no UserService here — user_init() below degrades. */
@@ -361,18 +358,20 @@ static void resolve_remember(const char *ti, const char *name, const char *art, 
         s_rs_art[sizeof s_rs_art - 1] = 0;
     } else s_rs_art[0] = 0;
 }
-/* Media apps post Watching/Listening instead of Playing. IDs verified
- * against Sony TMDB (names resolve there too). */
+/* Media apps post Watching/Listening instead of Playing. Known IDs cover
+ * the common apps offline; when TMDB has resolved the title, its category
+ * (gde/gdn) classifies other media apps automatically. */
 int detect_media_type(const char *title_id){
     static const struct { const char *id; int type; } media[] = {
         { "CUSA00127", 3 }, /* Netflix -> Watching */
         { "CUSA01015", 3 }, /* YouTube -> Watching */
+        { "CUSA01780", 2 }, /* Spotify -> Listening */
     };
     if(!title_id) return 0;
     for(unsigned i = 0; i < sizeof media/sizeof media[0]; i++){
         if(!strcmp(title_id, media[i].id)) return media[i].type;
     }
-    return 0;
+    return tmdb_media_type_for(title_id);
 }
 
 const char *detect_last_titleid(void){ return s_last_titleid[0] ? s_last_titleid : NULL; }
@@ -446,7 +445,6 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
         return 1;
     }
     int want_retro  = g_cfg.retro_enabled && retro_wants(titleId);
-    int is_hb       = is_homebrew_id(titleId);
     int try_pkgzone = !want_retro && g_cfg.pkgzone_enabled && pkgzone_wants(titleId);
     int named = 0;
     if(want_retro){
@@ -456,30 +454,15 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
         } else {
             log_msg("retro: %s not found in any index", titleId);
         }
-    } else if(is_hb && sfo_appmeta_title(titleId, out_name, cap) == 0){
-        /* Every installed app has param.sfo in appmeta: authoritative name,
-         * no network, no community list to update. Cover comes from pkg-zone's
-         * deterministic path only when the third-party lookup is enabled. */
-        named = 1;
-        if(src_out) *src_out = "sfo";
-        if(g_cfg.pkgzone_enabled){
-            int an = snprintf(art, sizeof art, "https://" PKGZONE_HOST
-                              "/images/%s/cover.png", titleId);
-            if(an <= 0 || (size_t)an >= sizeof art) art[0] = 0;
-        }
-        log_msg("name: %s via appmeta param.sfo", out_name);
-    } else if(is_hb){
-        if(try_pkgzone && pkgzone_resolve(titleId, out_name, cap, art, sizeof art) == 0){
-            named = 1;
-            if(src_out) *src_out = "pkgzone";
-        }
-    } else if(tmdb_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+    } else if(!try_pkgzone && tmdb_resolve(titleId, out_name, cap, art, sizeof art) == 0){
+        /* v1.1 chain: Sony TMDB is the primary source for retail titles. */
         named = 1;
         if(src_out) *src_out = "tmdb";
-    } else if(sfo_appmeta_title(titleId, out_name, cap) == 0){
-        /* Retail with TMDB blocked/offline still gets its installed title. */
+    }
+    if(!named && try_pkgzone &&
+       pkgzone_resolve(titleId, out_name, cap, art, sizeof art) == 0){
         named = 1;
-        if(src_out) *src_out = "sfo";
+        if(src_out) *src_out = "pkgzone";
     }
     if(!named && g_cfg.custom_enabled){
         char cart[CUSTOM_MAX_URL] = "";
@@ -489,6 +472,28 @@ static int resolve_name_chain(const char *titleId, char *out_name, size_t cap,
             strncpy(art, cart, sizeof art - 1);
             art[sizeof art - 1] = 0;
         }
+    }
+    /* Homebrew cover fallback: a configurable URL template (e.g.
+     * https://pkg-zone.com/images/{TID}/cover.png) fills a missing cover
+     * only when the third-party pkg-zone switch is enabled. */
+    if(named && !art[0] && g_cfg.pkgzone_enabled && g_cfg.cover_url_template[0]){
+        const char *t = g_cfg.cover_url_template;
+        size_t o = 0;
+        for(size_t i = 0; t[i] && o + 1 < sizeof art; ){
+            if(!strncmp(t + i, "{TID}", 5) || !strncmp(t + i, "{tid}", 5)){
+                int lower = t[i + 1] == 't';
+                const char *src = titleId;
+                for(; *src && o + 1 < sizeof art; src++){
+                    char ch = *src;
+                    if(lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + ('a' - 'A'));
+                    art[o++] = ch;
+                }
+                i += 5;
+            } else {
+                art[o++] = t[i++];
+            }
+        }
+        art[o] = 0;
     }
     if(named){
         if(art[0]){

@@ -105,14 +105,22 @@ int tmdb_path(const char *titleId, char *out, size_t cap){
     return 0;
 }
 
-/* Parse a TMDB JSON body: names[0].name + icons[0].icon. */
-int tmdb_parse(const char *body, size_t len,
-               char *name, size_t name_cap, char *icon, size_t icon_cap){
+/* Parse a TMDB JSON body: names[0].name + icons[0].icon + category. */
+int tmdb_parse_ex(const char *body, size_t len,
+                  char *name, size_t name_cap, char *icon, size_t icon_cap,
+                  char *category, size_t category_cap){
     if(!body || !name || name_cap == 0) return -1;
     name[0] = 0; if(icon && icon_cap) icon[0] = 0;
+    if(category && category_cap) category[0] = 0;
     jl_val_t *r = jl_parse(body, len);
     if(!r) return -1;
     int rc = -1;
+    const jl_val_t *cat = jl_obj_get(r, "category");
+    if(category && category_cap && cat && cat->type == JL_STRING &&
+       cat->str && cat->strlen > 0 && cat->strlen < category_cap){
+        memcpy(category, cat->str, cat->strlen);
+        category[cat->strlen] = 0;
+    }
     const jl_val_t *names = jl_obj_get(r, "names");
     const jl_val_t *n0 = (names && names->type == JL_ARRAY) ? jl_arr_at(names, 0) : NULL;
     const jl_val_t *nm = n0 ? jl_obj_get(n0, "name") : NULL;
@@ -148,4 +156,9 @@ int tmdb_parse(const char *body, size_t len,
     }
     jl_free(r);
     return rc;
+}
+
+int tmdb_parse(const char *body, size_t len,
+               char *name, size_t name_cap, char *icon, size_t icon_cap){
+    return tmdb_parse_ex(body, len, name, name_cap, icon, icon_cap, NULL, 0);
 }

@@ -57,7 +57,7 @@ static int net_up(void){
 
 /* 8-entry cache: one lookup per title per process lifetime. */
 #define TMDB_CACHE_N 8
-static struct { char id[16]; char name[128]; char icon[256]; } s_cache[TMDB_CACHE_N];
+static struct { char id[16]; char name[128]; char icon[256]; char category[8]; } s_cache[TMDB_CACHE_N];
 static int s_cache_n = 0;
 
 
@@ -151,7 +151,7 @@ int tmdb_resolve(const char *titleId, char *name, size_t name_cap,
      * consoles port 80 is blocked, so the old fallback just burned the
      * connect timeout inside the poll loop / heartbeat path. No baked
      * tables: CUSA code + Sony CDN is the source of truth; callers fall
-     * through to local param.sfo / custom.json when offline. */
+     * through to pkg-zone / custom.json when offline (v1.1 chain). */
     char path[128];
     if(tmdb_path(titleId, path, sizeof path) != 0){
         log_msg("tmdb: %s is not a valid title id for this lookup", titleId);
@@ -163,8 +163,9 @@ int tmdb_resolve(const char *titleId, char *name, size_t name_cap,
     int n = https_get_tmdb(path, body, sizeof body, &status);
     if(n > 0) log_msg("tmdb: live via https for %s", titleId);
     if(n <= 0){ log_msg("tmdb: fetch fail status=%d", status); return -1; }
-    char iname[128] = "", iicon[256] = "";
-    if(tmdb_parse(body, (size_t)n, iname, sizeof iname, iicon, sizeof iicon) != 0){
+    char iname[128] = "", iicon[256] = "", icat[8] = "";
+    if(tmdb_parse_ex(body, (size_t)n, iname, sizeof iname, iicon, sizeof iicon,
+                     icat, sizeof icat) != 0){
         log_msg("tmdb: parse fail for %s", titleId);
         return -1;
     }
@@ -174,8 +175,22 @@ int tmdb_resolve(const char *titleId, char *name, size_t name_cap,
         strncpy(s_cache[s_cache_n].id, titleId, 15);
         strncpy(s_cache[s_cache_n].name, iname, 127);
         strncpy(s_cache[s_cache_n].icon, iicon, 255);
+        strncpy(s_cache[s_cache_n].category, icat, 7);
         s_cache_n++;
     }
-    log_msg("name: %s via tmdb", name);
+    log_msg("name: %s via tmdb%s%s", name,
+            icat[0] ? " category=" : "", icat);
+    return 0;
+}
+
+int tmdb_media_type_for(const char *titleId){
+    if(!titleId || !titleId[0]) return 0;
+    for(int i = 0; i < s_cache_n; i++){
+        if(!strcmp(s_cache[i].id, titleId)){
+            if(!strcmp(s_cache[i].category, "gde")) return 3; /* streaming/video app */
+            if(!strcmp(s_cache[i].category, "gdn")) return 2; /* music/audio app */
+            return 0;
+        }
+    }
     return 0;
 }

@@ -37,6 +37,10 @@ void cfg_defaults(cfg_t *c) {
     c->show_media = 1;
     c->show_homebrew = 1;
     c->auto_update = 1;
+    c->auto_update_install = 1;
+    strncpy(c->cover_url_template,
+            "https://pkg-zone.com/images/{TID}/cover.png",
+            sizeof(c->cover_url_template)-1);
     c->poll_interval_s = 12;
     c->presence_reconcile_s = 900;
     strncpy(c->token, "SET_ME", sizeof(c->token)-1);
@@ -165,6 +169,7 @@ int cfg_load(const char *path, cfg_t *c) {
     STR("large_art", large_art);
     STR("small_art", small_art);
     STR("browser_art", browser_art);
+    STR("cover_url_template", cover_url_template);
 #undef STR
     /* User-local title overrides: {"CUSA11995": "Marvel's Spider-Man"}.
      * Defensive: wrong types, overlong keys/names, and overflow past
@@ -201,6 +206,7 @@ int cfg_load(const char *path, cfg_t *c) {
     o = jl_obj_get(root, "show_media");    if (o && o->type == JL_BOOL)   next.show_media = (int)o->num;
     o = jl_obj_get(root, "show_homebrew"); if (o && o->type == JL_BOOL)   next.show_homebrew = (int)o->num;
     o = jl_obj_get(root, "auto_update");     if (o && o->type == JL_BOOL)   next.auto_update = (int)o->num;
+    o = jl_obj_get(root, "auto_update_install"); if (o && o->type == JL_BOOL) next.auto_update_install = (int)o->num;
     o = jl_obj_get(root, "debug");           if (o && o->type == JL_BOOL)   next.debug = (int)o->num;
     o = jl_obj_get(root, "poll_interval_s");
     if (o && o->type == JL_NUMBER) {
@@ -295,6 +301,8 @@ int cfg_save(const char *path, const cfg_t *c) {
     jl_obj_set(r, "show_media",    jl_new_bool(c->show_media));
     jl_obj_set(r, "show_homebrew", jl_new_bool(c->show_homebrew));
     jl_obj_set(r, "auto_update",     jl_new_bool(c->auto_update));
+    jl_obj_set(r, "auto_update_install", jl_new_bool(c->auto_update_install));
+    jl_obj_set(r, "cover_url_template", jl_new_string(c->cover_url_template));
     jl_obj_set(r, "debug",           jl_new_bool(c->debug));
     jl_obj_set(r, "poll_interval_s", jl_new_number((double)c->poll_interval_s));
     jl_obj_set(r, "presence_reconcile_s", jl_new_number((double)c->presence_reconcile_s));

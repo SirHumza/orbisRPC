@@ -70,8 +70,8 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
   source lists updated; e2e gates updated for caps 1734653 / v9 / rotation
   persistence / qos echo / installation id / REST v9.
 
-- **Dead-module removal**: `appdb.c/.h` deleted (zero daemon callers); `build_sdk.sh` and `tests/Makefile` no longer compile or link SQLite; `detect.c` header documents the real BigApp + name-chain behaviour; duplicate `remember_titleid` calls removed. `sfo.c/.h` is restored (pure parser only) for on-console appmeta naming; `ws_skip.c` deleted and its test-only arithmetic replaced by the whole-`ws.c` `ws_safety` suite.
-- **Homebrew coverage without manual entries**: every installed app has `/system_data/priv/appmeta/<TID>/param.sfo`; `resolve_name_chain()` reads its `TITLE` for homebrew (and as retail fallback when TMDB is unreachable), paired with pkg-zone's deterministic cover URL when `pkgzone_enabled`. pkg-zone scrape and `custom.json` remain fallbacks.
+- **Dead-module removal**: `appdb.c/.h` deleted (zero daemon callers); `build_sdk.sh` and `tests/Makefile` no longer compile or link SQLite; `detect.c` header documents the real BigApp + name-chain behaviour; duplicate `remember_titleid` calls removed. `sfo.c/.h` was later removed again (v1.1 TMDB chain restored); `ws_skip.c` deleted and its test-only arithmetic replaced by the whole-`ws.c` `ws_safety` suite.
+- **Homebrew coverage without manual entries (superseded)**: the local `param.sfo` parser added here was removed again — local appmeta fields overlap between games and media and the v1.1 TMDB/pkg-zone/custom chain is the single source of truth. Homebrew covers can still use `cover_url_template` when `pkgzone_enabled`.
 - **Audit cleanup (final batch)**: TMDB plain-HTTP port-80 fallback removed (TLS-only; no heartbeat/poll stall); `presence_reconcile_s` added to config (default 900, 0 disables, clamped 0–86400) and used by the daemon instead of hardcoded 900; `is_homebrew_id` and `pkgzone_wants` share one predicate (valid 9-char TITLEID, not CUSA/NPXS/retro/HARC/ELUA/ELUS/ELPM); `config/custom.json` gains issue #37 `SSBU00001`; `tests/e2e_consumer.py` gates the new invariants; `docs/CONFIG.md`, `docs/DAEMON.md`, `docs/PRODUCTION.md` synced to current defaults (official PSN presence, no small badge, web identity, local appmeta naming).
 - **Gateway loop hardening (follow-up batch)**: `discord_close_code_rc()`
   classifies closes (4004 park, 4008 >=60 s backoff, 4010-4014 permanent
@@ -172,7 +172,7 @@ Still open:
 - `orbisrpc/bigapp.c:7-15` vs `orbisrpc/pkgzone.c:20-46` — Two divergent homebrew predicates (`is_homebrew_id` accepts any id ≥4 chars incl. HARC/ELUA; `pkgzone_wants` demands 9 chars and rejects HARC/ELUA/ELUS/ELPM despite comment). — **FIXED** (`pkgzone_wants` returns the single `is_homebrew_id` predicate; tests pin agreement)
 - `orbisrpc/detect.c:54-56` — Unreachable code: `#ifndef ORBISRPC_SDK_PAYLOAD` nested inside `#ifdef ORBISRPC_SDK_PAYLOAD`; `orbisrpc/detect.c:451` `if(fg == 2)` is dead. — **OPEN**
 - `orbisrpc/gamecache.c:86-87` (+ `:14`, `:146`, `:229`, `:70-71`) — Per-entry budget 720 B vs escaped worst case ~1300 B → serialize returns NULL, nothing written; `s_loaded_from_file` is a dead flag; a future `at` makes now-when negative so the row never expires. — **OPEN**
-- `orbisrpc/tmdb.c:299-303` — Chained transports contradict the design note (22 s TLS then 10 s plain HTTP retry that the comment says is blocked). — **FIXED** (`http_get`/port-80 fallback deleted; TLS-only with local param.sfo/custom fallthrough)
+- `orbisrpc/tmdb.c:299-303` — Chained transports contradict the design note (22 s TLS then 10 s plain HTTP retry that the comment says is blocked). — **FIXED** (`http_get`/port-80 fallback deleted; TLS-only with pkg-zone/custom fallthrough)
 - `orbisrpc/jsonstr.c:29-37` — Surrogate pairs not combined → emoji/astral titles become invalid UTF-8; `orbisrpc/pkgzone.c:77` checks `i + 4 < len` before `strncmp(..., "&nbsp;", 6)` → reads `src[i+5]` when `i + 5 == len`. — **FIXED**
 
 ## 5. Config / JSON / TLS / updater / log
@@ -180,16 +180,16 @@ Still open:
 - `orbisrpc/cfg.c` — Discord token and `qos_token` stored plaintext in `config.json` (and written to disk); cfg save perms/fsync issues; plaintext token persisted. — **OPEN**
 - `orbisrpc/jsonlite.c` — Number parsing/formatting bugs and Unicode handling bugs. — **OPEN**
 - `orbisrpc/tls.c` — `tls_free()` fd leak. — **OPEN**
-- `orbisrpc/updater.c`, `orbisrpc/updater_http.c`, `orbisrpc/updater_util.c` — Dead self-update code in daemon (only notify is used; docs claim signed self-updates). — **OPEN**
+- `orbisrpc/updater.c`, `orbisrpc/updater_http.c`, `orbisrpc/updater_util.c` — Self-update restored as verified install: allowlisted `orbisRPC.elf` asset with release `sha256:` digest + ELF/size checks, timestamped backups, atomic replace, 24 h failed-tag backoff, safe-mode skip, execv reload; notify-only retained via `auto_update_install=false`. — **FIXED**
 - `orbisrpc/log.c` — Log rotation unbounded (grows without cap). — **OPEN**
 - `orbisrpc/fw.c` — `fw` fallback is dead. — **OPEN**
-- Docs overclaim: `docs/CONFIG.md:55`, `docs/DAEMON.md:92`, `docs/PRODUCTION.md:25` — "Signed self-updates / boot rollback" (`orbisrpc/updater.h:1,10-12` is notify-only; `orbisrpc/daemon.c:477-492` only calls `updater_check_notify`; `tests/e2e_consumer.py:75` asserts rollback symbols absent; `docs/INSTALLER.md:72-73` says the daemon never replaces itself). — **FIXED** (CONFIG/DAEMON/PRODUCTION rewritten for notify-only updates, 30-day cache, real detection/naming scope, web identity)
+- Docs overclaim: `docs/CONFIG.md:55`, `docs/DAEMON.md:92`, `docs/PRODUCTION.md:25` — "Signed self-updates / boot rollback" (`orbisrpc/updater.h:1,10-12` is notify-only; `orbisrpc/daemon.c:477-492` only calls `updater_check_notify`; `tests/e2e_consumer.py:75` asserts rollback symbols absent; `docs/INSTALLER.md:72-73` says the daemon never replaces itself). — **FIXED** (docs synced to verified self-update + TMDB chain + status/stats receipts)
 
 ## 6. Tests / CI / docs
 
 - `tests/.objs/{auth_rotation,gateway_safety,installer_safety,ws_safety}` + `tests/test_icfg` — Compiled ELF x86-64 binaries committed (commit `2e71d9f`); `.gitignore` only ignores `tests/test_utils`. — **OPEN**
 - `tests/e2e_consumer.py:93` — "art/disk-cache" gate passes only because `artwork_cache.json` survives as a comment saying the cache was removed. — **OPEN**
-- `tests/e2e_consumer.py:95-98` — "signed updates, no unsigned fallback" matches "refus" in `updater.c`'s redirect-host refusal while `orbisrpc/updater.h:14` says "No signature is verified". — **OPEN**
+- `tests/e2e_consumer.py:95-98` — update gates now assert the verified-install path (release digest + ELF validation + allowlisted hosts/redirect refusal + backup/atomic) and notify-only mode. — **FIXED**
 - `docs/CONFIG.md:5-6` — "SET_ME token logs reminder and daemon waits" is false: `orbisrpc/daemon.c:464-471` returns 1, `orbisrpc/supervise.c:83-84` breaks, `orbisrpc/main.c:17` exits. — **OPEN**
 - `docs/PRODUCTION.md:15-18` — Detection claims sandbox-mount scan + save/appdir/atime + eboot fast-switch; `docs/DAEMON.md:36-39` says BigApp+TitleId only; `tests/e2e_consumer.py:116-118` admits not implemented. — **OPEN**
 - `docs/PRODUCTION.md:3-7`, `:77` — Stale "Verified ALL PASS Production" report for a different build/size; `docs/NATIVE_PROGRESS.md:118` "No console test was run"; `:125-132` gates open. — **OPEN**

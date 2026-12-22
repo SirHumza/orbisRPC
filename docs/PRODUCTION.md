@@ -22,11 +22,12 @@ lines). Deployed at `/data/payloads/orbisrpcooked`.
 - `detect.c` — foreground app id/title id from libSceSystemService
   (`sceSystemServiceGetAppIdOfBigApp` + `sceLncUtilGetAppTitleId`), plus
   ShellUI scene log for Settings and Web Browser. One shared
-  `resolve_name_chain()`: config `titles` -> games_cache -> retro -> local
-  appmeta `param.sfo` for homebrew (all installed apps, no manual list) /
-  Sony TMDB HTTPS-only for retail (with local `param.sfo` fallback when
-  offline) -> pkg-zone fallback cover/name -> custom.json (disk-cached 24 h)
-  -> raw-ID fallback. Tri-state unknown-hold, 5-min raw retry.
+  `resolve_name_chain()`: config `titles` -> games_cache -> retro ->
+  pkgzone (homebrew) / Sony TMDB HTTPS-only (retail) -> configurable
+  cover URL template (when art is missing) -> custom.json (disk-cached 24 h,
+  60 s failure backoff) -> raw-ID fallback. Media classification uses known
+  IDs plus TMDB `category` (`gde`/`gdn`), never local appmeta. Tri-state
+  unknown-hold, 5-min raw retry.
 - `discord.c`/`ws.c`/`tls.c` — gateway v9, Discord web IDENTIFY matching
   Vesktop web tokens (capabilities 1767421, build 698700, Chrome/Mac UA,
   web properties, persisted `installation_id`, `client_state`), TLS 1.2
@@ -36,15 +37,23 @@ lines). Deployed at `/data/payloads/orbisrpcooked`.
   installation id to `gateway.json`.
 - `art.c` — mp: proxy via external-assets on `/api/v9` with the same web
   identity headers (8-slot per-boot url -> mp: cache, JSON-escaped URLs,
-  HTTP status logging), pack-pattern fallback, uploaded-key fallback; a
-  failed POST omits the cover instead of emitting a dangling asset key.
+  HTTP status logging, 5-min negative cache for failed URLs), pack-pattern
+  fallback, uploaded-key fallback; a failed POST omits the cover instead of
+  emitting a dangling asset key. Presence updates use Discord's 5-per-60s
+  window; WS Upgrade carries browser-like no-cache headers; presence
+  reconcile uses +/-10% jitter.
   Home tile: PlayStation logo default; game tile: cover art + title + timer
   only (small badge/tooltips removed).
-- `sfo.c` — bounds-checked PARAM.SFO `TITLE` parser + on-console appmeta
-  lookup (`/system_data/priv/appmeta/<TID>/param.sfo`), restored for
-  automatic homebrew naming.
-- `health.c`/`updater.c` — dirty-boot marker, 3-strike safe mode; update
-  check is notify-only (no download, no rollback; the setup app owns updates).
+- `status.c`/`stats.c` — owner-only atomic `status.json` receipt (build,
+  connection/token-rejected state, counts, current title, token hash prefix,
+  update state) and `stats.json` playtime aggregation from both ledger
+  generations.
+- `health.c`/`updater.c` — dirty-boot marker, 3-strike safe mode; verified
+  self-update: allowlisted `orbisRPC.elf` release asset only, size + ELF
+  header + `sha256:` digest from release API, timestamped backups, atomic
+  tmp+fsync+rename of both payload paths, 24 h failed-tag backoff, safe-mode
+  skip, clean exit(2) + `execv` reload. Check-only mode remains when
+  `auto_update_install=false`.
 - `cfg.c`/`lock.c`/`timesync.c` — schema'd fallible config, heartbeat-mtime
   single instance (no process-table walk), SNTP wall clock for timer ms.
 
@@ -68,16 +77,23 @@ playtime.log ledger. Presence reconciles every `presence_reconcile_s`
   appdb module and SQLite dependency remain deleted; the pure SFO parser is
   restored for local appmeta homebrew naming.
 - Deliberate skips: PSN credentials, UI editors, PS1/PS2 lists, extra
-  toggles, third-party scrapes (reasons in git history/discussion).
+  toggles, third-party scrapes (reasons in git history/discussion), local
+  appmeta `param.sfo` naming (removed again in favour of the v1.1
+  TMDB/pkg-zone/custom chain).
 
 ## Fixed this cycle
 
 Web identity matching (token 4004 root cause), official PSN presence with
 cover art, small badge/tooltips removed, PS4-safe fsync via path-based
-fd reopen, local appmeta param.sfo homebrew naming, TMDB plain-HTTP fallback
-removed, configurable reconcile interval, shared homebrew predicate,
-`config/custom.json` issue #37 SSBU00001 added, dead ws_skip helper deleted,
-cfg_save return, CI ASan+e2e jobs.
+fd reopen, v1.1 TMDB/pkg-zone/custom naming chain restored (param.sfo
+naming removed), TMDB plain-HTTP fallback removed, configurable reconcile
+interval, shared homebrew predicate, `config/custom.json` issue #37
+SSBU00001 added, dead ws_skip helper deleted, cfg_save return, CI ASan+e2e
+jobs, per-title custom presence overrides, configurable cover URL template,
+status.json/stats.json receipts, persistent 4004 token-rejected state,
+verified daemon self-update with backups + reload, presence 5-per-60s
+window, jittered reconcile, failed-URL art backoff, cache-miss backoff for
+custom.json, browser-like WS Upgrade headers.
 
 ## Not fixed (external / out of scope)
 

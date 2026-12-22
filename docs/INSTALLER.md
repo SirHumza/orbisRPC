@@ -70,7 +70,11 @@ them.
   which inverts the whole wizard.
 - No branch returns to start; cancel and skip always move forward.
 - The setup app checks GitHub releases and can download an accepted update.
-  The daemon only notifies about a newer release; it does not replace itself.
+  The daemon can also self-update when `auto_update_install` is true: it
+  verifies the allowlisted `orbisRPC.elf` asset (size, ELF header, release
+  `sha256:` digest), backs up both payload files to timestamped `.bak-*`
+  copies, atomically replaces them and reloads. `auto_update_install=false`
+  keeps check-and-notify only.
 
 ## Building
 
