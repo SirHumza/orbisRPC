@@ -1,13 +1,11 @@
 #include "../orbisrpc/jsonlite.h"
 #include "../orbisrpc/b64.h"
-#include "../orbisrpc/sfo.h"
 #include "../orbisrpc/tmdb_crypto.h"
 #include "../orbisrpc/updater.h"
 #include "../orbisrpc/art.h"
 #include "../orbisrpc/health.h"
 #include "../orbisrpc/clock.h"
 #include "../orbisrpc/cfg.h"
-#include "../orbisrpc/appdb.h"
 #include "../orbisrpc/discord.h"
 #include "../orbisrpc/timesync.h"
 #include "../orbisrpc/daemon.h"
@@ -26,7 +24,6 @@
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/pkgzone.h"
 #include "../installer/icfg.h"
-#include "sqlite3.h"
 #include <string.h>
 
 /* discord.c host stubs: builder tests never touch the wire. */
@@ -683,40 +680,6 @@ static void test_json_hostile(void) {
     big[70] = 0;
     assert(jl_parse(big, 70) == NULL);
 }
-static void test_sfo(void) {
-    /* minimal synthetic param.sfo: header + 1 entry (TITLE="Terraria") */
-    unsigned char sfo[128];
-    char out[64];
-    memset(sfo, 0, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[4]=0x01; sfo[5]=0x02;
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;   /* keys@36 data@48 */
-    sfo[20]=0; sfo[21]=0; sfo[22]=0x04; sfo[23]=0; /* key_off=0 fmt=0x0004 */
-    sfo[24]=9; sfo[28]=16; sfo[32]=0;   /* len=9 max=16 data_off=0 */
-    memcpy(sfo+36, "TITLE", 6);
-    memcpy(sfo+48, "Terraria", 9);
-    assert(sfo_title(sfo, 64, out, sizeof out) == 0);
-    assert(strcmp(out, "Terraria") == 0);
-    /* malformed: bad magic, truncated, insane count, OOB offsets */
-    unsigned char bad[64];
-    memset(bad, 0, sizeof bad);
-    assert(sfo_title(bad, sizeof bad, out, sizeof out) != 0);
-    assert(sfo_title(sfo, 10, out, sizeof out) != 0);
-    sfo[16]=200; /* count overflow */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[16]=1; sfo[8]=200; /* key_off OOB */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[8]=36;
-    /* tiny output buffer still safe */
-    assert(sfo_title(sfo, 64, out, 4) == 0);
-    assert(out[3] == 0);
-    /* unterminated key region: must fail, not read OOB */
-    memset(sfo, 0x41, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;
-    sfo[20]=0; sfo[22]=0x04; sfo[24]=9; sfo[28]=16; sfo[32]=0;
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-}
 static void test_tmdb(void) {
     unsigned char dig[20];
     char hex[41];
@@ -959,94 +922,6 @@ static void test_cfg_titles(void) {
         "https://raw.githubusercontent.com/SirHumza/orbisRPC/refs/heads/main/config/images/icons/ps-logo-small.png"));
     assert(!strcmp(c.browser_art,
         "https://raw.githubusercontent.com/SirHumza/orbisRPC/refs/heads/main/config/images/icons/web_browser.png"));
-}
-
-/* Test-only VFS shim. sqlite's DbPath-based xFullPathname can fail with a
- * silent SQLITE_CANTOPEN (no syscall, no errno, nothing logged) on some
- * runners. Our test paths are always absolute, so bypass it with a plain
- * copy and delegate everything else to the real unix VFS. */
-static sqlite3_vfs g_orx_wrap;
-static int g_orx_installed = 0;
-
-static int orx_fullpath(sqlite3_vfs *p, const char *z, int n, char *o){
-    size_t len = strlen(z) + 1;
-    (void)p;
-    if (len > (size_t)n) return SQLITE_CANTOPEN;
-    memcpy(o, z, len);
-    return SQLITE_OK;
-}
-
-static void orx_vfs_install(void){
-    sqlite3_vfs *under;
-    if (g_orx_installed) return;
-    g_orx_installed = 1;
-    (void)sqlite3_initialize();
-    under = sqlite3_vfs_find(0);
-    if (!under) return;
-    g_orx_wrap = *under; /* inherit szOsFile, mxPathname, all methods */
-    g_orx_wrap.pNext = 0; /* must not link into the old registry list */
-    g_orx_wrap.zName = "orxtest";
-    g_orx_wrap.xFullPathname = orx_fullpath;
-    (void)sqlite3_vfs_register(&g_orx_wrap, 1); /* default for this process */
-}
-
-static void test_appdb(void) {
-    char dir[64], db[96], meta[96], pj[160];
-    orx_vfs_install();
-    assert(make_tmpdir(dir, sizeof dir) == 0);
-    snprintf(db, sizeof db, "%s/app.db", dir);
-    /* Brand-new dir, so a pre-existing app.db is a stale artifact. sqlite
-     * opens with O_NOFOLLOW and fails ELOOP on a symlink where plain
-     * open() would follow it — clear the path before opening. */
-    unlink(db);
-    /* Pre-create so sqlite never exercises its CREATE branch; the test
-     * validates appdb reads/writes on a real file either way. */
-    { int prefd = open(db, O_RDWR|O_CREAT|O_TRUNC, 0600); if (prefd >= 0) close(prefd); }
-    snprintf(meta, sizeof meta, "%s/appmeta", dir);
-    assert(mkdir(meta, 0700) == 0);
-    sqlite3 *s = NULL;
-    (void)sqlite3_initialize();
-    int rc = sqlite3_open_v2(db, &s, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, NULL);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr, "DEBUG sqlite3_open_v2 rc=%d db=%s err=%s\n", rc, db, s ? sqlite3_errmsg(s) : "null");
-        sqlite3_close(s);
-    }
-    assert(rc == SQLITE_OK);
-    assert(sqlite3_exec(s, "CREATE TABLE tbl_appbrowse(titleId TEXT, titleName TEXT);", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appbrowse VALUES('CUSA11995','Marvel''s Spider-Man');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "CREATE TABLE tbl_appinfo(titleId TEXT, key TEXT, val TEXT);", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00001','TITLE_01','Lang One');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00001','TITLE','Base Name');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00002','TITLE','');", 0, 0, 0) == SQLITE_OK);
-    sqlite3_close(s);
-    char name[128];
-    /* tier 1: browse name wins */
-    assert(appdb_title_from(db, meta, "CUSA11995", name, sizeof name) == 0);
-    assert(!strcmp(name, "Marvel's Spider-Man"));
-    /* tier 2: bare TITLE preferred over TITLE_01 */
-    assert(appdb_title_from(db, meta, "CUSA00001", name, sizeof name) == 0);
-    assert(!strcmp(name, "Base Name"));
-    /* empty val rows never match; no param.json staged -> miss */
-    assert(appdb_title_from(db, meta, "CUSA00002", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA99999", name, sizeof name) != 0);
-    /* tier 3: staged param.json */
-    char gdir[128];
-    snprintf(gdir, sizeof gdir, "%s/CUSA00002", meta);
-    assert(mkdir(gdir, 0700) == 0);
-    snprintf(pj, sizeof pj, "%s/param.json", gdir);
-    FILE *f = fopen(pj, "wb");
-    assert(f);
-    fputs("{\"titleId\":\"CUSA00002\",\"titleName\":\"JSON Game\"}", f);
-    fclose(f);
-    assert(appdb_title_from(db, meta, "CUSA00002", name, sizeof name) == 0);
-    assert(!strcmp(name, "JSON Game"));
-    /* invalid inputs fail soft */
-    assert(appdb_title_from(db, meta, NULL, name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "short", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "cusa11995", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA1199!", name, sizeof name) != 0);
-    assert(appdb_title_from("/nonexistent/app.db", meta, "CUSA11995", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA11995", NULL, 0) != 0);
 }
 
 static void test_discord_builder(void) {
@@ -1943,13 +1818,11 @@ int main(void) {
     test_json_hostile();
     test_tmdb();
     test_updater();
-    test_sfo();
     test_base64();
     test_art_parse();
     test_health_safe_mode();
     test_cfg_titles();
     test_cfg_learn();
-    test_appdb();
     test_discord_builder();
     test_discord_rotated_token_take();
     test_discord_identify_builder();

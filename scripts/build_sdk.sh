@@ -47,17 +47,17 @@ fi
 export PS4_PAYLOAD_SDK="$SDK"
 export PATH="$HOME/llvmshim:$PATH"
 OUT="build-sdk"
+# Fresh object dir every run: a plain mkdir leaves .o files from deleted or
+# renamed sources behind, and the link glob below would silently include them.
+rm -rf "$OUT"
 mkdir -p "$OUT"
-CFLAGS="-O2 -Wall -DORBISRPC_SDK_PAYLOAD -Iorbisrpc -Ithird_party/mbedtls/include -Ithird_party/sqlite/sqlite-amalgamation-3510100"
-SQLITE_DIR="third_party/sqlite/sqlite-amalgamation-3510100"
+CFLAGS="-O2 -Wall -DORBISRPC_SDK_PAYLOAD -Iorbisrpc -Ithird_party/mbedtls/include"
 echo "=== daemon sources (SDK) ==="
-for f in log cfg jsonlite b64 template sfo bigapp fw pkgzone gamecache notify retro custom jsonstr tmdb_crypto tmdb updater updater_http updater_util tls ws detect discord gwstate daemon compat lock supervise timesync art health appdb main; do
+for f in log cfg jsonlite b64 template bigapp fw pkgzone gamecache notify retro custom jsonstr tmdb_crypto tmdb updater updater_http updater_util tls ws detect discord gwstate daemon compat lock supervise timesync art health main; do
   # clock has no .c (header-only helper lives in compat.c); skip if missing
   [ -f "orbisrpc/$f.c" ] || continue
   "$CC" $CFLAGS -c -o "$OUT/$f.o" "orbisrpc/$f.c" || { echo "FAIL: $f"; exit 1; }
 done
-echo "=== sqlite (SDK, readonly, no threads/extensions) ==="
-"$CC" $CFLAGS -Os -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -c -o "$OUT/sqlite3.o" "$SQLITE_DIR/sqlite3.c" || { echo "FAIL: sqlite"; exit 1; }
 echo "=== mbedtls (SDK, skip net_sockets/timing/entropy_poll) ==="
 for f in $(find third_party/mbedtls/library -name '*.c' ! -name 'net_sockets.c' ! -name 'timing.c' ! -name 'entropy_poll.c' | sort); do
   o="$OUT/mbed_$(echo "$f" | sed 's|third_party/mbedtls/library/||; s|\.c$||').o"

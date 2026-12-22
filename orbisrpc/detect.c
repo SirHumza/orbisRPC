@@ -1,22 +1,19 @@
 /* detect.c
- * Foreground-game detection on PS4.
+ * Foreground-game detection and title naming on PS4.
  *
- * Primary signal: sceShellCoreUtilIsAppLaunched() — resolved at runtime via
- * dlopen/dlsym (libSceShellCoreUtil.sprx). Returns 1 when a user app (game)
- * is in the foreground vs the home screen. This is the reliable "playing"
- * indicator; it stays 0 on the home screen so presence clears.
+ * Primary signal (payload build): sceSystemServiceGetAppIdOfBigApp() names
+ * the app in front and sceLncUtilGetAppTitleId() turns the app id into a
+ * TITLEID; bigapp_classify() separates game / system UI (NPXS*) / none /
+ * unknown. A failed or unknown read must hold position, never clear
+ * presence. The host build uses detect_foreground_active().
  *
- * Fallback (if ShellCoreUtil can't be resolved in the payload context):
- * sceUserServiceGetForegroundUser >= 0 + most-recent app.xml heuristic.
+ * Title naming chain (shared by detect_current_game and
+ * detect_name_for_title): config titles -> games_cache.json -> retro /
+ * pkgzone / TMDB -> community custom.json. Fresh resolves are persisted to
+ * games_cache.json. The raw TITLEID is the last-resort display fallback.
  *
- * Title naming is best-effort:
- *   a) /data/app/<titleid>/app.xml <title> for the most-recently-modified dir
- *   b) app.db tbl_app_static scan (crude byte scan)
- *   c) titleId (CUSAxxxxx) as last resort
- *
- * NOTE: mapping the foreground app to its pid/titleId is not exposed by the
- * public SDK, so the NAME is heuristic. The core signal (a game is in the
- * foreground) is reliable via ShellCoreUtil.
+ * Settings / browser screen state is read from the kernel scene log
+ * (kern.msgbuf OnFocusActiveSceneChanged), best-effort.
  */
 #include "detect.h"
 #include "cfg.h"
@@ -509,8 +506,6 @@ int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap
     }
     if(fg == 0) return -1;
     have_tid = 1;
-    remember_titleid(titleId);
-    s_last_art[0] = 0;
 #else
     {
         int fg = detect_foreground_active();
@@ -518,10 +513,6 @@ int detect_current_game(char *out_name, size_t cap, char *out_path, size_t p_cap
         if(!fg) return -1;
     }
     have_tid = (scan_recent_titleid(titleId,sizeof titleId)==0);
-    if(have_tid){
-        remember_titleid(titleId);
-        s_last_art[0] = 0;
-    }
 #endif
     if(have_tid){
         remember_titleid(titleId);

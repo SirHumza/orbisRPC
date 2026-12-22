@@ -61,6 +61,7 @@ Fixed in code + pinned by host tests (`make -C tests test`, `make -C tests asan`
   source lists updated; e2e gates updated for caps 1734653 / v9 / rotation
   persistence / qos echo / installation id / REST v9.
 
+- **Dead-module removal**: `appdb.c/.h` and `sfo.c/.h` deleted (zero daemon callers); `build_sdk.sh` and `tests/Makefile` no longer compile or link SQLite; `detect.c` header documents the real BigApp + name-chain behaviour; duplicate `remember_titleid` calls removed; `pkgzone.c` HARC/ELUA comment aligned with code.
 - **Gateway loop hardening (follow-up batch)**: `discord_close_code_rc()`
   classifies closes (4004 park, 4008 >=60 s backoff, 4010-4014 permanent
   stop with daemon exit 1 via `gw_fatal`, others reconnect); presence
@@ -155,7 +156,7 @@ Still open:
 - `orbisrpc/retro.c:170-171` (+ `orbisrpc/custom.c:157-158`) — Dead HTTP/2 check: `strncmp(win, "HTTP/2 200", 11)` compares 11 bytes of a 10-char literal → never matches. — **FIXED**
 - `orbisrpc/detect.c:478` vs `:487-490`, `:586` — `games_cache` is consulted before `cfg_title` though the comment says hand-edited overrides win; `detect_name_for_title` uses the opposite order. — **FIXED**
 - `orbisrpc/detect.c:577-624` — Second divergent resolver (skips `gamecache_get`/`custom_resolve`, runs TMDB first even for retro ids). — **OPEN**
-- `orbisrpc/appdb.c:1-147` + `orbisrpc/sfo.c:1-67` — Dead in daemon (zero callers in `orbisrpc/`, only tests); `orbisrpc/detect.c:14` still advertises the app.db tier; `orbisrpc/appdb.c:24` is a third copy of the valid-tid rule. — **OPEN**
+- `orbisrpc/appdb.c:1-147` + `orbisrpc/sfo.c:1-67` — Dead in daemon (zero callers in `orbisrpc/`, only tests); `orbisrpc/detect.c:14` still advertises the app.db tier; `orbisrpc/appdb.c:24` is a third copy of the valid-tid rule. — **FIXED** (modules deleted, `detect.c` header rewritten, SQLite dropped from the SDK build and host test link, tests removed)
 - `orbisrpc/bigapp.c:36-41` — `app_id == -1` maps to `BIGAPP_NONE` (home) while other negatives map to `UNKNOWN`; a failed query is treated as game closed. — **OPEN**
 - `orbisrpc/bigapp.c:7-15` vs `orbisrpc/pkgzone.c:20-46` — Two divergent homebrew predicates (`is_homebrew_id` accepts any id ≥4 chars incl. HARC/ELUA; `pkgzone_wants` demands 9 chars and rejects HARC/ELUA/ELUS/ELPM despite comment). — **OPEN**
 - `orbisrpc/detect.c:54-56` — Unreachable code: `#ifndef ORBISRPC_SDK_PAYLOAD` nested inside `#ifdef ORBISRPC_SDK_PAYLOAD`; `orbisrpc/detect.c:451` `if(fg == 2)` is dead. — **OPEN**

@@ -35,11 +35,12 @@ int pkgzone_wants(const char *title_id){
      * SCUS97399 was scraped here forever (302/500 every poll) while
      * retro-games -- which has it -- was never consulted. */
     if(retro_wants(title_id)) return 0;
-    /* Homebrew that targets a retro platform (self-hosted, custom-built).
-     * retro.c does not list these and neither index carries them -- checked
-     * all three: HARC/ELUA/ELUS/ELPM are 0 entries everywhere. So they stay
-     * out of retro-games but still belong here rather than falling through
-     * to a guaranteed miss. */
+    /* Homebrew targeting a retro platform (self-hosted, custom-built):
+     * retro.c does not list these and neither retro-games nor pkg-zone
+     * carries them -- checked all three, HARC/ELUA/ELUS/ELPM have 0 entries
+     * everywhere. Skip the scrape (it would only 404/500 every poll); the
+     * resolver falls through to a cheap local TMDB id reject and then
+     * custom.json/config can still name them. */
     if(!strncmp(title_id, "HARC", 4) || !strncmp(title_id, "ELUA", 4) ||
        !strncmp(title_id, "ELUS", 4) || !strncmp(title_id, "ELPM", 4))
         return 0;

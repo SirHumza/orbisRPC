@@ -53,8 +53,9 @@ the timer. Sessions append to playtime.log ledger.
   text, NPXS-skip classification, backoff cadence, asset-key fallback.
 - PSN-API tool: small system badge pattern.
 - XeCord / gateway-spec research: gateway v9, capabilities 1734653,
-  external-assets `mp:` proxy, `platform: "ps4"` header. appdb/SFO code is
-  no longer in the daemon path.
+  external-assets `mp:` proxy, `platform: "ps4"` header. The unused
+  appdb/SFO modules (and the SQLite dependency they pulled into the
+  daemon build) have been deleted.
 - Deliberate skips: PSN credentials, UI editors, PS1/PS2 lists, extra
   toggles, third-party scrapes (reasons in git history/discussion).
 

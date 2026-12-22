@@ -50,7 +50,7 @@ App internals: [INSTALLER.md](INSTALLER.md).
 | Script | What |
 |---|---|
 | `build_sdk_from_source.sh` | Clones `ps4-payload-dev/sdk`, pins the ref, refuses unless `crt/patch.c` has the firmware cases, `make DESTDIR=… clean install`. Run once. |
-| `build_sdk.sh` | Compiles the daemon (`orbisrpc/*.c` + vendored sqlite + mbedTLS) and links `build-sdk/orbisrpc_sdk.elf` with daemon-world libs only. Needs `PS4_PAYLOAD_SDK` (and `PS4_SDK_SRC` for the firmware gate). Called by `make payload`. |
+| `build_sdk.sh` | Compiles the daemon (`orbisrpc/*.c` + vendored mbedTLS) and links `build-sdk/orbisrpc_sdk.elf` with daemon-world libs only. Needs `PS4_PAYLOAD_SDK` (and `PS4_SDK_SRC` for the firmware gate). Called by `make payload`. |
 | `build_pkg.sh` | Wrapper that exports `OO_PS4_TOOLCHAIN` and runs `make`. |
 | `gfx2bmp.py` | Artwork PNG → BMP, used by `make gfx`. |
 | `gen_icon_header.py` | Regenerates `orbisrpc/icon_embedded.h` from the notification icon. |
@@ -76,15 +76,11 @@ design. Daemon-world set only: `libkernel_web.sprx`,
 
 ## Host tests (`tests/`)
 
-- `make -C tests test` — unit tests (json, sfo, tmdb, updater, art,
-  health, cfg, appdb, discord builder, …).
+- `make -C tests test` — unit tests (json, tmdb, updater, art,
+  health, cfg, discord builder, …).
 - `make -C tests asan` — same suite under ASan/UBSan.
 - `python3 tests/e2e_consumer.py` — source-contract checks (no dead
   secrets in shipped files, session/health/clock/art wiring, detection
   shape). Needs no console; the payload-linkage check skips outside the
   SDK job.
 
-SQLite note: tests link the vendored amalgamation
-(`third_party/sqlite/sqlite-amalgamation-3510100`), not system sqlite,
-and install a test-only VFS shim — the stock `xFullPathname` path fails
-silent-CANTOPEN on some CI runners.
