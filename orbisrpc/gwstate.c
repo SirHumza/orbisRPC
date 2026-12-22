@@ -3,6 +3,7 @@
 #include "discord.h"
 #include "jsonlite.h"
 #include "log.h"
+#include "fsutil.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,11 +49,22 @@ static int safe_qos(const char *s){
     return 1;
 }
 
+static int safe_installation_id(const char *s){
+    if(!s || !safe_printable(s, 64)) return 0;
+    size_t n = strlen(s);
+    if(n < 8 || n >= 64) return 0;
+    for(size_t i = 0; i < n; i++){
+        unsigned char c = (unsigned char)s[i];
+        if(!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
 int gw_state_ensure_installation(gw_state_t *s){
     if(!s) return 0;
-    if(safe_printable(s->installation_id, sizeof s->installation_id) &&
-       strlen(s->installation_id) == 36)
-        return 0;
+    if(safe_installation_id(s->installation_id)) return 0;
     discord_make_uuid(s->installation_id);
     return 1;
 }
@@ -135,11 +147,8 @@ int gw_state_save(const char *path, const gw_state_t *s){
     FILE *f = fopen(tmp, "wb");
     if(!f){ free(json); return -1; }
     int ok = (fputs(json, f) >= 0) && (fflush(f) == 0);
-    if(ok){
-        int fd = fileno(f);
-        if(fd < 0 || fsync(fd) != 0) ok = 0;
-    }
     if(fclose(f) != 0) ok = 0;
+    if(ok && orbis_fsync_path(tmp) != 0) ok = 0;
     free(json);
     if(!ok || rename(tmp, path) != 0){
         remove(tmp);

@@ -2,6 +2,7 @@
 #include "cfg.h"
 #include "jsonlite.h"
 #include "log.h"
+#include "fsutil.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,7 @@ void cfg_defaults(cfg_t *c) {
     c->pkgzone_enabled = 1;
     c->retro_enabled = 1;
     c->custom_enabled = 1;
-    c->show_firmware = 1;
+    c->show_firmware = 0;
     c->show_idle = 1;
     c->show_media = 1;
     c->show_homebrew = 1;
@@ -39,10 +40,9 @@ void cfg_defaults(cfg_t *c) {
     c->poll_interval_s = 12;
     strncpy(c->token, "SET_ME", sizeof(c->token)-1);
     strncpy(c->presence_state, "On PS4", sizeof(c->presence_state)-1);
-    /* Presence shows three lines: name, details, state (+ timer). The details
-     * line says what you are doing; the state line carries the firmware. */
-    strncpy(c->presence_details_game, "Playing %name%",
-            sizeof(c->presence_details_game)-1);
+    /* Official PSN presence is just title + cover art + timer. Optional
+     * operator templates can still add a details/state line if set. */
+    c->presence_details_game[0] = 0;
     strncpy(c->presence_details_home, "Idling on Home Menu",
             sizeof(c->presence_details_home)-1);
     strncpy(c->presence_settings_text, "In Settings",
@@ -320,13 +320,12 @@ int cfg_save(const char *path, const cfg_t *c) {
     FILE *f = fopen(tmp, "wb");
     int ok = 0;
     if (f) {
-        int fd = fileno(f);
-        ok = fd >= 0 && fchmod(fd, S_IRUSR | S_IWUSR) == 0;
-        if(ok) ok = (fputs(s, f) >= 0);
+        ok = (fputs(s, f) >= 0);
         if(fflush(f) != 0) ok = 0;
-        /* force bytes to disk before rename */
-        if(ok) { int fd = fileno(f); if(fd >= 0 && fsync(fd) != 0) ok = 0; }
         if(fclose(f) != 0) ok = 0;
+        /* fileno() is unusable on PS4; chmod/fsync the path instead. */
+        if(ok && chmod(tmp, S_IRUSR | S_IWUSR) != 0) ok = 0;
+        if(ok && orbis_fsync_path(tmp) != 0) ok = 0;
         if(ok && rename(tmp, path) != 0) ok = 0;
         if(!ok){
             remove(tmp);

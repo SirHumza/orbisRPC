@@ -4,19 +4,24 @@
 #include "ws.h"
 #include "jsonlite.h"
 
-/* Official desktop client IDENTIFY constants (web bundle 0.0.421, build
- * 663810). Capabilities 1734653 (0x1A77FD) includes bit 8; Discord may
- * rotate the user token in READY, and the daemon must persist the
- * replacement. Requesting the same value as the official client while
- * consuming READY.auth_token/qos_token keeps the session consistent. */
-#define DISCORD_GW_CAPABILITIES 1734653u
-#define DISCORD_CLIENT_VERSION "0.0.421"
-#define DISCORD_CLIENT_BUILD 663810
-#define DISCORD_ELECTRON_VERSION "37.6.0"
-#define DISCORD_USER_AGENT \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " \
-    "(KHTML, like Gecko) discord/0.0.421 Chrome/138.0.7204.251 " \
-    "Electron/37.6.0 Safari/537.36"
+/* Discord web client identity (web bundle build 698700, matching the
+ * Vesktop/Chrome browser that mints the user's token). Discord ties a
+ * user token to the client class that created it; using a desktop
+ * IDENTIFY/REST fingerprint with a web-minted token gets 401 on REST and
+ * ultimately 4004 on the gateway. Keep IDENTIFY, WebSocket and REST on
+ * this one web identity. Capabilities 1767421 is the value the current
+ * web bundle sends; READY may rotate the token and qos_token, which the
+ * daemon persists. */
+#define DISCORD_GW_CAPABILITIES 1767421u
+#define DISCORD_CLIENT_BUILD 698700
+#define DISCORD_WEB_UA \
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " \
+    "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+#define DISCORD_WEB_BROWSER_VERSION "150.0.0.0"
+#define DISCORD_WEB_OS_VERSION "10.15.7"
+#define DISCORD_WEB_LOCALE "en-GB"
+#define DISCORD_WEB_TIMEZONE "Europe/London"
+#define DISCORD_WEB_ACCEPT_LANGUAGE "en-GB,en;q=0.9"
 #define DISCORD_QOS_TOKEN_CAP 3072
 
 typedef struct {
@@ -55,6 +60,9 @@ jl_val_t *discord_build_identify(const char *token);
 jl_val_t *discord_build_identify_ex(const char *token,
                                     const char *qos_token_wrapped,
                                     const char *installation_id);
+/* Web getSuperProperties() object, shared by IDENTIFY and REST
+ * X-Super-Properties so both carry the exact same client fingerprint. */
+jl_val_t *discord_build_super_properties(void);
 /* Wrap READY.qos_token (base64 DerivedQosData) into the base64 QosToken
  * protobuf the official client sends in IDENTIFY. Returns 0 on success. */
 int discord_wrap_qos_token(const char *derived_b64, int active,

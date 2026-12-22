@@ -266,6 +266,29 @@ int discord_wrap_qos_token(const char *derived_b64, int active,
     return 0;
 }
 
+jl_val_t *discord_build_super_properties(void){
+    jl_val_t *pp = jl_new_object();
+    if(!pp) return NULL;
+    jl_obj_set(pp,"os",jl_new_string("Mac OS X"));
+    jl_obj_set(pp,"browser",jl_new_string("Chrome"));
+    jl_obj_set(pp,"device",jl_new_string(""));
+    jl_obj_set(pp,"device_model_name",jl_new_string(""));
+    jl_obj_set(pp,"system_locale",jl_new_string(DISCORD_WEB_LOCALE));
+    jl_obj_set(pp,"has_client_mods",jl_new_bool(1));
+    jl_obj_set(pp,"referrer",jl_new_string(""));
+    jl_obj_set(pp,"referring_domain",jl_new_string(""));
+    jl_obj_set(pp,"referrer_current",jl_new_string(""));
+    jl_obj_set(pp,"referring_domain_current",jl_new_string(""));
+    jl_obj_set(pp,"browser_user_agent",jl_new_string(DISCORD_WEB_UA));
+    jl_obj_set(pp,"browser_version",jl_new_string(DISCORD_WEB_BROWSER_VERSION));
+    jl_obj_set(pp,"os_version",jl_new_string(DISCORD_WEB_OS_VERSION));
+    jl_obj_set(pp,"release_channel",jl_new_string("stable"));
+    jl_obj_set(pp,"client_build_number",jl_new_int(DISCORD_CLIENT_BUILD));
+    jl_obj_set(pp,"client_event_source",jl_new_null());
+    jl_obj_set(pp,"client_launch_id",jl_new_string(discord_launch_id()));
+    return pp;
+}
+
 jl_val_t *discord_build_identify_ex(const char *token,
                                     const char *qos_token,
                                     const char *installation_id){
@@ -290,44 +313,21 @@ jl_val_t *discord_build_identify_ex(const char *token,
     if(!dd){ jl_free(root); return NULL; }
     jl_obj_set(dd,"token",jl_new_string(token));
     if(!jl_obj_get(dd,"token")){ jl_free(dd); jl_free(root); return NULL; }
-    /* Mirror the official Discord desktop-client IDENTIFY (appendix E of
-     * docs/research/discord-gateway-spec.md): same capabilities, properties,
-     * client_state and presence shape. qos_token is emitted only when the
-     * gateway previously issued one for this token. */
+    /* Mirror the current Discord web-client IDENTIFY: getSuperProperties()
+     * plus client_app_state, is_fast_connect, gateway_connect_reasons and
+     * installation_id. qos_token is emitted only when the gateway
+     * previously issued one for this token. */
     jl_obj_set(dd,"capabilities",jl_new_int((int)DISCORD_GW_CAPABILITIES));
-    jl_val_t *pp=jl_new_object();
+    jl_val_t *pp=discord_build_super_properties();
     if(!pp){ jl_free(dd); jl_free(root); return NULL; }
-    jl_obj_set(pp,"os",jl_new_string("Windows"));
-    jl_obj_set(pp,"browser",jl_new_string("Discord Client"));
-    jl_obj_set(pp,"device",jl_new_string(""));
-    jl_obj_set(pp,"system_locale",jl_new_string("en-US"));
-    jl_obj_set(pp,"client_version",jl_new_string(DISCORD_CLIENT_VERSION));
-    jl_obj_set(pp,"os_version",jl_new_string("10.0.22631"));
-    jl_obj_set(pp,"os_arch",jl_new_string("x64"));
-    jl_obj_set(pp,"app_arch",jl_new_string("x64"));
-    jl_obj_set(pp,"has_client_mods",jl_new_bool(0));
-    jl_obj_set(pp,"client_launch_id",jl_new_string(discord_launch_id()));
-    jl_obj_set(pp,"release_channel",jl_new_string("stable"));
-    jl_obj_set(pp,"browser_user_agent",jl_new_string(DISCORD_USER_AGENT));
-    jl_obj_set(pp,"browser_version",jl_new_string(DISCORD_ELECTRON_VERSION));
-    jl_obj_set(pp,"os_sdk_version",jl_new_string("10"));
-    jl_obj_set(pp,"client_event_source",jl_new_null());
-    jl_obj_set(pp,"client_build_number",jl_new_int(DISCORD_CLIENT_BUILD));
-    jl_obj_set(pp,"native_build_number",jl_new_int(0));
-    jl_obj_set(pp,"client_app_state",jl_new_string("unfocused"));
+    jl_obj_set(pp,"client_app_state",jl_new_string("focused"));
     jl_obj_set(pp,"is_fast_connect",jl_new_bool(0));
-    jl_obj_set(pp,"gateway_connect_reasons",jl_new_string("COLD_START"));
+    jl_obj_set(pp,"gateway_connect_reasons",jl_new_string("AppSkeleton"));
     jl_obj_set(pp,"installation_id",jl_new_string(inst_id));
     jl_obj_set(dd,"properties",pp);
     jl_val_t *cs=jl_new_object();
     if(!cs){ jl_free(dd); jl_free(root); return NULL; }
     jl_obj_set(cs,"guild_versions",jl_new_object());
-    jl_obj_set(cs,"highest_last_message_id",jl_new_string("0"));
-    jl_obj_set(cs,"read_state_version",jl_new_int(0));
-    jl_obj_set(cs,"user_guild_settings_version",jl_new_int(-1));
-    jl_obj_set(cs,"user_settings_version",jl_new_int(-1));
-    jl_obj_set(cs,"private_channels_version",jl_new_int(0));
-    jl_obj_set(cs,"api_code_version",jl_new_int(0));
     jl_obj_set(dd,"client_state",cs);
     jl_obj_set(dd,"compress",jl_new_bool(0));
     jl_val_t *pr=jl_new_object();

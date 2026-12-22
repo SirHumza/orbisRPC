@@ -11,6 +11,7 @@
 #include <sys/time.h>
 #endif
 #include "clock.h"
+#include "fsutil.h"
 
 #ifdef ORBISRPC_SDK_PAYLOAD
 /* Payload-SDK builds: the SDK libc already provides errno, gmtime_r,

@@ -873,10 +873,11 @@ static void test_cfg_titles(void) {
     assert(c.retro_enabled == 1 && c.custom_enabled == 0);
     f = fopen(path, "wb");
     assert(f);
-    fputs("{\"token\":\"t\",\"show_firmware\":0}", f);
+    fputs("{\"token\":\"t\",\"show_firmware\":false,\"show_idle\":2}", f);
     fclose(f);
     assert(cfg_load(path, &c) == 0);
-    assert(c.show_firmware == 1); /* only JSON booleans override defaults */
+    assert(c.show_firmware == 0); /* official PSN default: no firmware line */
+    assert(c.show_idle == 1);     /* only JSON booleans override defaults */
     f = fopen(path, "wb");
     assert(f);
     fputs("{\"token\":\"t\",\"titles\":{\"CUSA11995\":\"Marvel's Spider-Man\","
@@ -1024,22 +1025,21 @@ static void test_discord_identify_builder(void){
     assert(v && v->type == JL_STRING && !strcmp(v->str, "user-token"));
     assert(jl_obj_get(d, "qos_token") == NULL);
     v = jl_obj_get(d, "capabilities");
-    assert(v && v->type == JL_NUMBER && v->inum == 1734653);
-    assert((v->inum & 256) == 256); /* official desktop capability value */
+    assert(v && v->type == JL_NUMBER && v->inum == 1767421);
     const jl_val_t *props = jl_obj_get(d, "properties");
     assert(props && props->type == JL_OBJECT);
-    v = jl_obj_get(props, "client_version");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "0.0.421"));
+    v = jl_obj_get(props, "browser");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "Chrome"));
     v = jl_obj_get(props, "client_build_number");
-    assert(v && v->type == JL_NUMBER && v->inum == 663810);
+    assert(v && v->type == JL_NUMBER && v->inum == 698700);
     v = jl_obj_get(props, "client_launch_id");
     assert(v && v->type == JL_STRING && strlen(v->str) == 36);
     v = jl_obj_get(props, "installation_id");
     assert(v && v->type == JL_STRING && strlen(v->str) == 36);
     const jl_val_t *cs = jl_obj_get(d, "client_state");
     assert(cs && cs->type == JL_OBJECT);
-    v = jl_obj_get(cs, "highest_last_message_id");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "0"));
+    v = jl_obj_get(cs, "guild_versions");
+    assert(v && v->type == JL_OBJECT);
     jl_free(p);
 
     assert(discord_build_identify(NULL) == NULL);
@@ -1738,9 +1738,9 @@ static void test_retro(void) {
 static void test_show_flags(void) {
     cfg_t c;
     cfg_defaults(&c);
-    /* all on by default: a config that predates the keys keeps today's
-     * behaviour rather than silently hiding everything */
-    assert(c.show_firmware == 1);
+    /* Official PSN presence shows no firmware line by default; the other
+     * visibility gates stay on so a config predating them keeps behaviour. */
+    assert(c.show_firmware == 0);
     assert(c.show_idle     == 1);
     assert(c.show_media    == 1);
     assert(c.show_homebrew == 1);

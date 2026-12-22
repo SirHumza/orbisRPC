@@ -75,7 +75,7 @@ static FILE *open_log(const char *want){
         if(!f) continue;
         /* cap check AFTER open to avoid stat->remove TOCTOU */
         struct stat st;
-        if(fstat(fileno(f), &st) == 0 && st.st_size > LOG_CAP){
+        if(stat(cand[i], &st) == 0 && st.st_size > LOG_CAP){
             fclose(f);
             remove(cand[i]);
             f = fopen(cand[i], "ab");

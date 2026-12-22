@@ -154,25 +154,25 @@ static int art_post(const char *app_id, const char *token, const char *url,
     esc[ei] = 0;
     int pl = snprintf(payload, sizeof payload, "{\"urls\":[\"%s\"]}", esc);
     if(pl <= 0 || pl >= (int)sizeof payload){ tls_free(t); return -1; }
-    /* Discord's user-token security checks expect the REST call to carry
-     * the same desktop-client fingerprint as IDENTIFY (X-Super-Properties,
-     * Electron UA, API v9, installation id). A bare token-only POST is an
-     * anomaly and can get the session/token flagged. */
-    char sp_json[768];
-    int sp_len = snprintf(sp_json, sizeof sp_json,
-        "{\"os\":\"Windows\",\"browser\":\"Discord Client\",\"device\":\"\","
-        "\"system_locale\":\"en-US\",\"has_client_mods\":false,"
-        "\"client_version\":\"%s\",\"os_version\":\"10.0.22631\","
-        "\"os_sdk_version\":\"10\",\"os_arch\":\"x64\",\"app_arch\":\"x64\","
-        "\"release_channel\":\"stable\",\"client_build_number\":%d,"
-        "\"native_build_number\":0,\"client_event_source\":null,"
-        "\"client_launch_id\":\"%s\","
-        "\"browser_user_agent\":\"%s\",\"browser_version\":\"%s\"}",
-        DISCORD_CLIENT_VERSION, DISCORD_CLIENT_BUILD,
-        discord_launch_id(), DISCORD_USER_AGENT, DISCORD_ELECTRON_VERSION);
-    if(sp_len <= 0 || sp_len >= (int)sizeof sp_json){ tls_free(t); return -1; }
+    /* The token was minted by the web client, so REST must carry the same
+     * web fingerprint as gateway IDENTIFY (X-Super-Properties, Chrome/Mac
+     * UA, en-GB locale, installation id). This is what fixed the 401 on
+     * external-assets and lets cover art resolve to mp:. */
+    jl_val_t *sp = discord_build_super_properties();
+    char *sp_json = sp ? jl_stringify(sp) : NULL;
+    jl_free(sp);
+    if(!sp_json){ tls_free(t); return -1; }
+    size_t sp_len = strlen(sp_json);
     char sp_b64[1024];
-    b64_encode((const unsigned char *)sp_json, (size_t)sp_len, sp_b64);
+    char *sp_encoded = NULL;
+    {
+        size_t need = 4 * ((sp_len + 2) / 3) + 1;
+        if(need <= sizeof sp_b64) sp_encoded = sp_b64;
+        else sp_encoded = (char*)malloc(need);
+        if(!sp_encoded){ free(sp_json); tls_free(t); return -1; }
+        b64_encode((const unsigned char *)sp_json, sp_len, sp_encoded);
+    }
+    free(sp_json);
     char inst_hdr[128] = "";
     const char *inst = discord_installation_id();
     if(inst && inst[0]){
@@ -180,24 +180,27 @@ static int art_post(const char *app_id, const char *token, const char *url,
                           "X-Installation-ID: %s\r\n", inst);
         if(in <= 0 || in >= (int)sizeof inst_hdr) inst_hdr[0] = 0;
     }
-    char req[2048];
+    char req[3072];
     int rl = snprintf(req, sizeof req,
         "POST /api/v9/applications/%s/external-assets HTTP/1.1\r\n"
-        "Host: %s\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\n"
+        "Host: %s\r\nAccept: */*\r\nAccept-Language: %s\r\n"
         "Authorization: %s\r\nContent-Type: application/json\r\n"
         "Content-Length: %d\r\nPriority: u=1, i\r\n"
-        "Sec-Ch-Ua: \"Not)A;Brand\";v=\"8\", \"Chromium\";v=\"138\"\r\n"
-        "Sec-Ch-Ua-Mobile: ?0\r\nSec-Ch-Ua-Platform: \"Windows\"\r\n"
+        "Sec-Ch-Ua: \"Chromium\";v=\"150\", \"Not_A Brand\";v=\"24\"\r\n"
+        "Sec-Ch-Ua-Mobile: ?0\r\nSec-Ch-Ua-Platform: \"macOS\"\r\n"
         "Sec-Fetch-Dest: empty\r\nSec-Fetch-Mode: cors\r\n"
         "Sec-Fetch-Site: same-origin\r\n"
         "User-Agent: %s\r\n"
-        "X-Debug-Options: bugReporterEnabled\r\n"
-        "X-Discord-Locale: en-US\r\nX-Discord-Timezone: America/New_York\r\n"
+        "X-Discord-Locale: %s\r\nX-Discord-Timezone: %s\r\n"
         "%s"
         "X-Super-Properties: %s\r\n"
+        "Origin: https://discord.com\r\n"
         "Referer: https://discord.com/channels/@me\r\n"
         "Connection: close\r\n\r\n",
-        app_id, ART_HOST, token, pl, DISCORD_USER_AGENT, inst_hdr, sp_b64);
+        app_id, ART_HOST, DISCORD_WEB_ACCEPT_LANGUAGE, token, pl,
+        DISCORD_WEB_UA, DISCORD_WEB_LOCALE, DISCORD_WEB_TIMEZONE,
+        inst_hdr, sp_encoded);
+    if(sp_encoded != sp_b64) free(sp_encoded);
     if(rl <= 0 || rl >= (int)sizeof req){ tls_free(t); return -1; }
     if(tls_write(t, req, (size_t)rl) < 0){ tls_free(t); return -1; }
     if(tls_write(t, payload, (size_t)pl) < 0){ tls_free(t); return -1; }

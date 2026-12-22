@@ -13,6 +13,7 @@
 #include "timesync.h"
 #include "health.h"
 #include "log.h"
+#include "fsutil.h"
 #include "ws.h"
 #include "discord.h"
 #include "detect.h"
@@ -170,9 +171,11 @@ static void details_for_home(char *out, size_t cap){
 }
 static void details_for_game(const char *title_id, const char *name,
                              char *out, size_t cap){
+    if(!out || cap == 0) return;
+    out[0] = 0;
     char fw[16];
     current_fw(fw, sizeof fw);
-    const char *tmpl;
+    const char *tmpl = "";
     /* Media apps get their own phrasing: Discord draws a "Watching" context
      * of its own for type 3, so this line says where, not what. */
     if(title_id && title_id[0] && detect_media_type(title_id) == 3)
@@ -182,9 +185,12 @@ static void details_for_game(const char *title_id, const char *name,
      * now that presence_details_game exists. */
     else if(g_cfg.presence_state[0] && strcmp(g_cfg.presence_state, "On PS4") != 0)
         tmpl = g_cfg.presence_state;
-    else
-        tmpl = g_cfg.presence_details_game[0]
-            ? g_cfg.presence_details_game : "Playing %name%";
+    /* The old default "Playing %name%" duplicated the bold game title and
+     * is not part of official PSN presence; treat it as unset. */
+    else if(g_cfg.presence_details_game[0] &&
+            strcmp(g_cfg.presence_details_game, "Playing %name%") != 0)
+        tmpl = g_cfg.presence_details_game;
+    if(!tmpl[0]) return;
     expand_presence(out, cap, tmpl, name, title_id, fw);
 }
 static void details_for_settings(char *out, size_t cap){
@@ -369,9 +375,9 @@ static void sess_save(const char *tid, const char *name, int64_t started){    jl
     FILE *f = fopen("/data/orbisRPC/session.json.new", "wb");
     if(f){
         int ok = (fputs(s, f) >= 0) && (fflush(f) == 0);
-        /* force bytes to disk before rename (same as cfg_save) */
-        if(ok){ int fd = fileno(f); if(fd < 0 || fsync(fd) != 0) ok = 0; }
         if(fclose(f) != 0) ok = 0;
+        /* force bytes to disk before rename (same as cfg_save) */
+        if(ok && orbis_fsync_path("/data/orbisRPC/session.json.new") != 0) ok = 0;
         if(ok && rename("/data/orbisRPC/session.json.new",
                         "/data/orbisRPC/session.json") != 0){
             log_msg("session save failed; will retry on next transition");

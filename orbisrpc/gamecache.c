@@ -3,6 +3,7 @@
 #include "jsonlite.h"
 #include "log.h"
 #include "clock.h"
+#include "fsutil.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -186,8 +187,8 @@ void gamecache_save(void){
     size_t n = strlen(json);
     if(fwrite(json, 1, n, f) != n) ok = 0;
     if(ok && fflush(f) != 0) ok = 0;
-    if(ok){ int fd = fileno(f); if(fd >= 0 && fsync(fd) != 0) ok = 0; }
     if(fclose(f) != 0) ok = 0;
+    if(ok && orbis_fsync_path(tmp) != 0) ok = 0;
     free(json);
     /* Atomic: a half-written cache is worse than a missing one. */
     if(ok) rename(tmp, GAMECACHE_PATH);
