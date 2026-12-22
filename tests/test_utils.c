@@ -952,17 +952,12 @@ static void test_discord_builder(void) {
     const jl_val_t *as = jl_obj_get(a, "assets");
     assert(as == NULL);
     jl_free(a);
-    /* system badge: mp: URL used as-is with platform hover text */
+    /* no badge/tooltip: legacy small-art param must not attach a bubble */
     a = discord_build_activity("On PS4", "Marvel's Spider-Man","Playing on PlayStation 4","ps_logo_blue",NULL,
         "CUSA11995", "1536977374795538532", NULL, NULL, "mp:1/2/logo",
         1700000000LL, "");
     assert(a);
-    as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "small_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "mp:1/2/logo"));
-    v = jl_obj_get(as, "small_text");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "PlayStation 4"));
+    assert(jl_obj_get(a, "assets") == NULL);
     jl_free(a);
     /* media type mapping survives */
     a = discord_build_activity(NULL, "YouTube","Watching on PlayStation 4","ps_logo_blue",NULL, "CUSA01015", "app",
@@ -1618,7 +1613,7 @@ static void test_activity_assets(void) {
     assert(jl_obj_get(as, "small_image") == NULL); /* no badge on home */
     jl_free(a);
 
-    /* playing: game icon large, playing asset as the badge */
+    /* playing: no cover resolved -> no assets at all, and never a badge */
     a = discord_build_activity("Firmware 13.52", "Some Game",
         "Playing on PlayStation 4", NULL, "ps_logo_blue",
         "CUSA11995", "app", NULL, NULL, NULL, 1700000000LL, "");
@@ -1626,10 +1621,7 @@ static void test_activity_assets(void) {
     v = jl_obj_get(a, "details");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "Playing on PlayStation 4"));
     as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    assert(jl_obj_get(as, "large_image") == NULL); /* never a dangling key */
-    v = jl_obj_get(as, "small_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "ps_logo_blue"));
+    assert(as == NULL);
     jl_free(a);
 
     /* an empty key falls back rather than sending an empty asset */

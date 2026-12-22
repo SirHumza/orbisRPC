@@ -810,7 +810,6 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
             jl_val_t *as=jl_new_object();
             if(as){
                 jl_obj_set(as,"large_image",jl_new_string(src_url));
-                jl_obj_set(as,"large_text",jl_new_string(title_id));
                 jl_obj_set(act,"assets",as);
             }
         } else if(src_url && token && token[0] &&
@@ -818,9 +817,6 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
             jl_val_t *as=jl_new_object();
             if(as){
                 jl_obj_set(as,"large_image",jl_new_string(mp));
-                /* hover carries the raw title ID (PC-tool pattern):
-                 * visible lines stay clean, ID one hover away. */
-                jl_obj_set(as,"large_text",jl_new_string(title_id));
                 jl_obj_set(act,"assets",as);
             }
         } else if(src_url){
@@ -831,45 +827,12 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
             log_msg("art: no cover for %s (external-assets unresolved)", title_id);
         }
     }
-    /* System badge (PC-tool pattern): small corner tile, e.g. the
-     * PlayStation logo next to game art. mp: URLs resolve through the
-     * disk-cached proxy; anything unresolvable is omitted, never sent
-     * raw (bad small images drop the whole activity). */
-    int playing_art = title_id && title_id[0] &&
-                       strcmp(title_id,"home") != 0 &&
-                       strcmp(title_id,"settings") != 0 &&
-                       strcmp(title_id,"browser") != 0;
-    if(asset_playing && asset_playing[0] && playing_art){
-        jl_val_t *as = jl_obj_get(act, "assets");
-        if(!as || as->type != JL_OBJECT){
-            as = jl_new_object();
-            if(as) jl_obj_set(act, "assets", as);
-        }
-        if(as && as->type == JL_OBJECT){
-            jl_obj_set(as, "small_image", jl_new_string(asset_playing));
-            jl_obj_set(as, "small_text", jl_new_string("PlayStation 4"));
-        }
-    } else if(small_art_url && small_art_url[0]){
-        char smp[512] = "";
-        const char *simg = NULL;
-        if(!strncmp(small_art_url, "mp:", 3)){
-            simg = small_art_url;
-        } else if(!strncmp(small_art_url, "http", 4) && token && token[0] &&
-                  art_resolve_mp(application_id, token, small_art_url, smp, sizeof smp)){
-            simg = smp;
-        }
-        if(simg){
-            jl_val_t *as = jl_obj_get(act, "assets");
-            if(!as || as->type != JL_OBJECT){
-                as = jl_new_object();
-                if(as) jl_obj_set(act, "assets", as);
-            }
-            if(as && as->type == JL_OBJECT){
-                jl_obj_set(as, "small_image", jl_new_string(simg));
-                jl_obj_set(as, "small_text", jl_new_string("PlayStation 4"));
-            }
-        }
-    }
+    /* No corner badge / hover tooltip on game presence: the official PSN
+     * activity is just cover art, title and timer. The legacy small badge
+     * rendered as an overlapping "PlayStation 4" bubble on Discord, so it is
+     * intentionally not emitted. */
+    (void)asset_playing;
+    (void)small_art_url;
     return act;
 }
 
