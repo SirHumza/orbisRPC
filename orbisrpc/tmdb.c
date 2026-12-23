@@ -6,6 +6,7 @@
 #include "log.h"
 #include "tls.h"
 #include "updater_http.h"
+#include "netresolve.h"
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -68,31 +69,10 @@ static int https_get_tmdb(const char *path, char *out, size_t cap, int *out_stat
     if(!path || !out || cap < 2) return -1;
     if(net_up() < 0) return -1;
 #ifdef ORBISRPC_SDK_PAYLOAD
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(TMDB_HOST, "443", &hints, &res) != 0 || !res){
-        log_msg("tmdb: dns fail for %s", TMDB_HOST);
-        return -1;
-    }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(fd < 0){ log_msg("tmdb: socket fail errno=%d", errno); freeaddrinfo(res); return -1; }
-    struct timeval tv = { .tv_sec = TMDB_HTTPS_DEADLINE_S, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) < 0){
-        log_msg("tmdb: connect %s:443 fail errno=%d", TMDB_HOST, errno);
-        freeaddrinfo(res); close(fd); return -1;
-    }
-    freeaddrinfo(res);
-    {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    tls_ctx_t *t = tls_start(fd, TMDB_HOST);
-    if(!t){
-        log_msg("tmdb: tls handshake failed for %s (see tls: lines above)", path);
-        close(fd);
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(TMDB_HOST, 443, 5, TMDB_HTTPS_DEADLINE_S,
+                              1, &t, NULL) != 0){
+        log_msg("tmdb: connect/tls fail for %s", TMDB_HOST);
         return -1;
     }
     char req[512];

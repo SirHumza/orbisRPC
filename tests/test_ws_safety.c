@@ -1,12 +1,14 @@
 /* Focused host regressions for ws_connect cleanup and request bounds. */
 #define ORBISRPC_SDK_PAYLOAD 1
 #include "../orbisrpc/ws.c"
+#include "../orbisrpc/netresolve.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
 
 struct tls_ctx { int unused; };
@@ -17,8 +19,10 @@ int daemon_stop_requested(void) { return 0; }
 void log_msg(const char *fmt, ...) { (void)fmt; }
 int log_is_debug(void) { return 0; }
 tls_ctx_t *tls_start(int fd, const char *host) { (void)fd; (void)host; return (tls_ctx_t *)&fake_tls; }
+tls_ctx_t *tls_start_timeout(int fd, const char *host, int timeout_s) { (void)timeout_s; return tls_start(fd, host); }
 void tls_free(tls_ctx_t *t) { (void)t; }
 int tls_write(tls_ctx_t *t, const void *buf, size_t len) { (void)t; (void)buf; writes++; return (int)len; }
+int tls_write_deadline(tls_ctx_t *t, const void *buf, size_t len, int64_t dl) { (void)dl; return tls_write(t, buf, len); }
 static unsigned char *g_rx;
 static size_t g_rx_len, g_rx_off, g_rx_chunk;
 int tls_read(tls_ctx_t *t, void *buf, size_t cap) {
@@ -227,5 +231,30 @@ int main(void) {
     close(server);
 
     test_fragmented_messages();
+
+    /* Candidate hygiene: router/captive-portal DNS answers are not dialable
+     * public endpoints; real public IPv4 addresses are kept. */
+    {
+        struct in_addr a;
+        assert(inet_pton(AF_INET, "10.0.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "192.168.1.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "127.0.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "0.0.0.0", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "100.64.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "169.254.1.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "172.16.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "192.0.2.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "198.18.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "198.51.100.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "203.0.113.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "224.0.0.1", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "255.255.255.255", &a) == 1 && !netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "162.159.133.234", &a) == 1 && netresolve_is_public(&a));
+        assert(inet_pton(AF_INET, "185.199.108.133", &a) == 1 && netresolve_is_public(&a));
+        netresolve_invalidate("gateway.discord.gg");
+        assert(netresolve_ipv4("127.0.0.1", &a, 1) == 1);
+        /* Invalid label: rejected locally before any socket is opened. */
+        assert(netresolve_ipv4("bad..host", &a, 1) == 0);
+    }
     return 0;
 }

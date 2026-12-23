@@ -29,6 +29,7 @@
 #include "status.h"
 #include "stats.h"
 #include <sys/stat.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -100,6 +101,11 @@ static int sleep_stop(int secs){
     for(int i = 0; i < secs; i++){
         if(s_stop) return 1;
         lock_heartbeat();
+        if(!lock_is_held()){
+            log_msg("WARN: single-instance lock was lost; stopping to avoid a duplicate daemon");
+            s_stop = 1;
+            return 1;
+        }
         sleep(1);
     }
     return s_stop;
@@ -338,7 +344,7 @@ static void persist_gateway_credentials(void){
     if(have_rot){
         cfg_t disk = g_cfg;
         int lk = cfg_lock(CFG_PATH);
-        int loaded = (lk >= 0 && cfg_load(CFG_PATH, &disk) == 0);
+        int loaded = (cfg_load(CFG_PATH, &disk) == 0);
         if(loaded && !rot_retry && disk.token[0] &&
            strcmp(disk.token, s_dc.token) != 0){
             /* Manual config edit during the session wins. */
@@ -483,7 +489,9 @@ static int reconnect_delay(int *fails, int base, unsigned *jctr){
     int b = base;
     for(int i = 1; i < n && b < 60; i++) b *= 2;
     if(b > 60) b = 60;
-    if(n > 10) b = 600;
+    /* Quiet persistence, but never a 10-minute blackout: a console that
+     * regains Wi-Fi should be back on Discord within two minutes. */
+    if(n > 10) b = 120;
     return backoff_jitter(b, jctr);
 }
 
@@ -514,16 +522,32 @@ int daemon_run(void){
     s_settings_posted = s_browser_posted = 0;
     memset(&s_dc, 0, sizeof s_dc);
     s_dc_armed = 1;
+#ifdef SIGPIPE
+    /* A peer RST during TLS/DNS writes must return EPIPE, not kill the daemon. */
+    signal(SIGPIPE, SIG_IGN);
+#endif
 #ifdef SIGTERM
     daemon_arm_signal(SIGTERM);
 #endif
 #ifdef SIGINT
     daemon_arm_signal(SIGINT);
 #endif
-    if(mkdir(DATA_DIR, 0777) != 0){
-        /* EEXIST is fine; anything else means payload can't persist config/log */
-        struct stat st;
-        if(stat(DATA_DIR, &st) != 0){
+    {
+        /* /data can be a moment late on early boot / immediate re-injection.
+         * Wait a bounded time instead of dying on the first mkdir failure. */
+        int ready = 0;
+        for(int waited = 0; waited <= 20; waited++){
+            if(mkdir(DATA_DIR, 0777) == 0){ ready = 1; break; }
+            struct stat st;
+            if(stat(DATA_DIR, &st) == 0 && S_ISDIR(st.st_mode)){ ready = 1; break; }
+            if(waited == 0){
+                log_init(LOG_PATH);
+                log_msg("waiting for %s to become writable (errno=%d)", DATA_DIR, errno);
+            }
+            if(s_stop || waited == 20) break;
+            sleep(1);
+        }
+        if(!ready){
             log_init(LOG_PATH);
             log_msg("FATAL: cannot create %s; check /data writable", DATA_DIR);
             log_close();
@@ -536,8 +560,20 @@ int daemon_run(void){
      * injections) stands down instead of fighting over the gateway. */
     {
         int lr = lock_acquire();
-        if(lr == 1){ log_msg("another daemon holds the lock; standing down"); log_close(); return 0; }
+        for(int waited = 0; lr == 1 && waited < 5 && !s_stop; waited++){
+            if(waited == 0)
+                log_msg("another daemon holds the lock; waiting briefly for it to exit");
+            sleep(1);
+            lr = lock_acquire();
+        }
+        if(lr == 1){
+            log_msg("another daemon holds the lock; standing down");
+            notify_once_boot("already", "orbisRPC is already running");
+            log_close();
+            return 0;
+        }
         if(lr != 0) log_msg("WARN: lock error; continuing without guard");
+        else notify_once_boot("boot", "orbisRPC loaded");
     }
     /* Crash recovery: unclean-boot marker + consecutive-failure counter.
      * Only boots that die before going healthy count; normal reboots and
@@ -546,23 +582,30 @@ int daemon_run(void){
     if(safe_mode)
         log_msg("WARN: repeated unclean boots; safe mode (updates off)");
     cfg_defaults(&g_cfg);
-    int config_lock = cfg_lock(CFG_PATH);
-    if(config_lock >= 0 && cfg_load(CFG_PATH, &g_cfg) != 0){
-        /* First boot: drop a template so FTP edit is the only step */
-        FILE *probe = fopen(CFG_PATH, "rb");
-        if(!probe){
-            cfg_defaults(&g_cfg);
-            if(cfg_save(CFG_PATH, &g_cfg) != 0)
-                log_msg("WARN: template config unwritable; token edits will not persist");
-            else
-                log_msg("created template %s; edit \"token\" then reboot", CFG_PATH);
-        } else fclose(probe);
-        log_msg("config load failed; running on defaults until valid config appears");
-        notify_once_boot("cfgfail", "config.json unreadable - using defaults");
-    } else if(config_lock < 0)
-        log_msg("WARN: config lock unavailable; using defaults until reload");
-    cfg_unlock(config_lock);
-    if(!g_cfg.enabled){ log_msg("disabled in config; exiting"); health_mark_clean(); log_close(); return 0; }
+    {
+        /* Reading config must NEVER depend on the advisory lock: some
+         * filesystems/kernels reject fcntl locks, and gating reads on it left
+         * the daemon stuck on defaults ("no token") on those consoles. */
+        int config_lock = cfg_lock(CFG_PATH);
+        if(config_lock < 0)
+            log_msg("WARN: config lock unavailable; reading/writing without it");
+        int load_rc = cfg_load(CFG_PATH, &g_cfg);
+        if(load_rc != 0){
+            /* First boot: drop a template so FTP edit is the only step */
+            FILE *probe = fopen(CFG_PATH, "rb");
+            if(!probe){
+                cfg_defaults(&g_cfg);
+                if(cfg_save(CFG_PATH, &g_cfg) != 0)
+                    log_msg("WARN: template config unwritable; token edits will not persist");
+                else
+                    log_msg("created template %s; edit \"token\" then reboot", CFG_PATH);
+            } else fclose(probe);
+            log_msg("config load failed; running on defaults until valid config appears");
+            notify_once_boot("cfgfail", "config.json unreadable - using defaults");
+        }
+        if(config_lock >= 0) cfg_unlock(config_lock);
+    }
+    if(!g_cfg.enabled){ log_msg("disabled in config; exiting"); lock_release(); health_mark_clean(); log_close(); return 0; }
     log_set_debug(g_cfg.debug);
     if(g_cfg.debug) log_dbg("debug logging on (config)");
     gw_state_init_once();
@@ -583,13 +626,19 @@ int daemon_run(void){
      * hourly ticks are single-host attempts (never stall heartbeats).
      * A fresh sync also steps the system clock itself so TLS cert
      * verification never fails after an RTC loss. */
-    if(time_sync_all() == 0) time_apply_offset();
+    if(time_sync_all() == 0){
+        time_apply_offset();
+        /* A clock step makes the lock mtime look old; refresh it right away
+         * so a concurrent launch never mistakes this live daemon for stale. */
+        lock_heartbeat();
+    }
     if(!have_token(&g_cfg)){
         /* Waiting for configuration is a HEALTHY boot, not a crash:
          * mark clean so token-less boots never trip safe mode. */
         health_mark_healthy();
         log_msg("FATAL: put your Discord user token in %s as \"token\":\"...\"", CFG_PATH);
         notify_once_boot("notoken", "No Discord token - edit config.json");
+        lock_release();
         log_close();
         return 1;
     }
@@ -655,6 +704,7 @@ int daemon_run(void){
      * fresh; this only fetches when missing/stale). Presence overrides are
      * looked up locally so a network stall can never delay heartbeats. */
     custom_prefetch();
+    lock_heartbeat();
     /* Stats ledger summary is refreshed at boot and after every session. */
     (void)stats_write(STATS_PATH);
     status_flush(1);
@@ -690,40 +740,61 @@ int daemon_run(void){
         /* re-read config every cycle so token edits land without a reboot.
          * On parse failure keep s_sess.last-good config instead of stale defaults. */
         {
+            lock_heartbeat();
+            if(!lock_is_held()){
+                log_msg("WARN: single-instance lock was lost; stopping to avoid a duplicate daemon");
+                s_stop = 1;
+                break;
+            }
             cfg_t next = g_cfg;
             int config_lock = cfg_lock(CFG_PATH);
-            if(config_lock >= 0 && cfg_load(CFG_PATH, &next) == 0){
+            if(cfg_load(CFG_PATH, &next) == 0){
                 if(next.debug != g_cfg.debug)
                     log_msg("debug logging %s", next.debug ? "on" : "off");
                 g_cfg = next;
                 log_set_debug(g_cfg.debug);
             }
             else log_msg("config reload failed; keeping last-good config");
-            cfg_unlock(config_lock);
+            if(config_lock >= 0) cfg_unlock(config_lock);
         }
         if(!have_token(&g_cfg)){
-            log_msg("no token in config; waiting %ds", backoff);
+            /* Poll config quickly so a token pasted right after launch is
+             * picked up within seconds, not after a full poll interval. */
+            int wait = base_poll > 5 ? 5 : base_poll;
+            log_msg("no token in config; waiting %ds for config.json", wait);
             notify_once_boot("notoken", "No Discord token - edit config.json");
-            if(sleep_stop(backoff)) break;
+            if(sleep_stop(wait)) break;
             continue;
         }
         if(auth_token_wait_for_change(rejected_token, g_cfg.token)){
             /* 4004 is an explicit auth rejection, not a transient network
              * error. Repeated IDENTIFY with the same credential cannot heal
-             * it and may make recovery noisier. Poll config on normal cadence. */
-            if(sleep_stop(base_poll)) break;
+             * it, but poll config quickly so a newly pasted token takes effect
+             * within a few seconds instead of a full poll interval. */
+            int wait = base_poll > 5 ? 5 : base_poll;
+            if(sleep_stop(wait)) break;
             continue;
         }
         if(rejected_token[0]) memset(rejected_token, 0, sizeof rejected_token);
         const char *qos_for_token = gw_state_qos_for_token(&s_gw, g_cfg.token);
         g_connected = 0;
         g_token_rejected = 0;
+        lock_heartbeat();
         int rc = discord_connect(&s_dc, g_cfg.token, qos_for_token,
                                  s_gw.installation_id);
+        lock_heartbeat();
+        if(!lock_is_held()){
+            log_msg("WARN: single-instance lock was lost during connect; stopping");
+            break;
+        }
         if(rc == -2){
             /* Keep the daemon alive, but do not identify repeatedly with a
              * credential the gateway has explicitly rejected. */
             snprintf(rejected_token, sizeof rejected_token, "%s", g_cfg.token);
+            /* A READY captured during a close race may have carried a new
+             * rotated token; persist it before wiping credentials or the old
+             * rejected token would be retried forever. */
+            persist_gateway_credentials();
             discord_clear_credentials(&s_dc);
             g_token_rejected = 1;
             snprintf(g_last_error, sizeof g_last_error,
@@ -735,7 +806,12 @@ int daemon_run(void){
             notify_once_boot("token4004_persist",
                              "Discord token rejected - update config.json");
             connect_failed_since_ok = 1;
-            if(sleep_stop(base_poll)) break;
+            {
+                /* Poll config every few seconds so pasting a fresh token
+                 * clears the rejected state promptly. */
+                int wait = base_poll > 5 ? 5 : base_poll;
+                if(sleep_stop(wait)) break;
+            }
             continue;
         }
         if(rc == -5){
@@ -756,9 +832,11 @@ int daemon_run(void){
             discord_clear_credentials(&s_dc);
             int wait = reconnect_delay(&conn_fails, base_poll, &jctr);
             if(rc == -4 && wait < 60) wait = 60; /* 4008 rate limit */
-            /* Throttled: the backoff already grows, so an unthrottled
-             * notification here fires every 13s and then every minute. */
-            notify_throttled("connect", "Cannot reach Discord - retrying", 300);
+            /* Only alert after a failure is clearly not a one-off blip
+             * (3 consecutive failed attempts), and throttle hard. The daemon
+             * itself keeps retrying quietly either way. */
+            if(conn_fails >= 3)
+                notify_throttled("connect", "Reconnecting to Discord...", 600);
             connect_failed_since_ok = 1;
             if(rc == -4){
                 log_msg("gateway rate limited (close 4008); retry in %ds", wait);
@@ -866,6 +944,16 @@ int daemon_run(void){
         /* re-post after every (re)connect so Discord never sticks on stale */
         int need_post = s_sess.active && s_sess.last[0];
         while(!s_stop){ /* inner: live session, serviced every second */
+            /* Keep the single-instance lock fresh on EVERY tick, not only in
+             * sleep_stop(): before this, a healthy connected daemon let its
+             * lock age past 60s, so any relaunch/autorun stole it and ran a
+             * second daemon concurrently -- the root of token/4004 chaos. */
+            lock_heartbeat();
+            if(!lock_is_held()){
+                log_msg("WARN: single-instance lock was lost; stopping to avoid a duplicate daemon");
+                s_stop = 1;
+                break;
+            }
             /* Poll every tick, not every detect poll: STOP must land within a
              * second even while a title is being resolved. */
             int64_t now = orbis_mono_s();

@@ -9,6 +9,7 @@
 #include "clock.h"
 #include "tls.h"
 #include "log.h"
+#include "netresolve.h"
 #ifdef ORBISRPC_SDK_PAYLOAD
 /* Payload-SDK build: plain BSD sockets, no Sony modules. getaddrinfo
  * replaces the kernel resolver; nothing needs initializing. */
@@ -103,52 +104,18 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     if(!w->rbuf){ log_msg("ws: rbuf alloc fail"); return -1; }
     if(net_ensure()<0) goto fail;
 #ifdef ORBISRPC_SDK_PAYLOAD
-    /* Resolve via libc (works wherever BSD sockets do). */
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
     {
-        char portbuf[16];
-        snprintf(portbuf, sizeof portbuf, "%d", port);
-        if(getaddrinfo(host, portbuf, &hints, &res) != 0 || !res){
-            log_msg("resolve fail: %s", host);
+        int fd = -1;
+        tls_ctx_t *tls = NULL;
+        if(netresolve_tls_connect(host, port, 5, 15, 1, &tls, &fd) != 0){
+            log_msg("ws connect fail -9");
             goto fail;
         }
+        w->fd = fd;
+        w->sock = fd;
+        w->tls = tls;
+        w->nb = 1;
     }
-    {
-        struct sockaddr_in *a = (struct sockaddr_in *)res->ai_addr;
-        unsigned char *q = (unsigned char *)&a->sin_addr.s_addr;
-        log_msg("dial %s -> %u.%u.%u.%u:%d", host, q[0], q[1], q[2], q[3], port);
-    }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(fd < 0){ log_msg("socket fail"); freeaddrinfo(res); goto fail; }
-    w->fd = fd; w->sock = fd;
-    {
-        struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    }
-    if(connect(fd, res->ai_addr, res->ai_addrlen) < 0){
-        log_msg("connect fail (syscall) to %s:%d", host, port);
-        freeaddrinfo(res);
-        goto fail;
-    }
-    freeaddrinfo(res);
-    {
-        /* Both timeouts stay armed for the socket's whole life (plus
-         * NBIO below): a stuck peer can never wedge the daemon silently —
-         * the failure observed on hardware was a frozen process with zero
-         * output and no timeout to break it. */
-        struct timeval tv0 = { .tv_sec = 15, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv0, sizeof tv0);
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof tv0);
-    }
-    {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    w->nb = 1;
-    log_msg("tcp established");
 #else
     /* memid = our net pool: passing 0 here fails with EBADF (0x80410109).
      * If pool creation failed, skip DNS and only allow IP literals. */
@@ -213,9 +180,12 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     log_msg("tcp established");
 #endif
     /* TLS handshake over the established connection (mbedTLS, no external
-     * module needed). Socket is NBIO; tls_start pumps it with a deadline. */
+     * module needed). Socket is NBIO; tls_start pumps it with a deadline.
+     * SDK builds already completed TCP+TLS via netresolve_tls_connect. */
+#ifndef ORBISRPC_SDK_PAYLOAD
     w->tls = tls_start(fd, host);
     if(!w->tls){ goto fail; }
+#endif
     /* HTTP Upgrade handshake. Match the web-client fingerprint sent in
      * IDENTIFY/REST: same Chrome/Mac UA and en-GB locale as Vesktop uses,
      * Chromium-style Origin, no default port suffix on Host. Do NOT
@@ -274,6 +244,11 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     log_msg("ws: connected (handshake ok)");
     return 0;
 fail:
+#ifdef ORBISRPC_SDK_PAYLOAD
+    /* Handshake failed above the TCP/TLS candidate loop: rotate away from
+     * the edge that accepted TLS but not the WebSocket upgrade. */
+    netresolve_invalidate(host);
+#endif
     if(w->tls){
         tls_free((tls_ctx_t*)w->tls); w->tls=NULL; /* closes w->fd */
     } else {
@@ -701,6 +676,18 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
 int ws_close(ws_t *w){
     if(!w) return -1;
     if(!w->connected){
+        /* A fault during ws_connect() can leave tls/fd assigned while
+         * connected is still 0; close them so supervisor retries don't leak. */
+        if(w->tls){
+            tls_free((tls_ctx_t*)w->tls); w->tls=NULL; /* closes w->fd */
+        } else if(w->fd >= 0){
+#ifdef ORBISRPC_SDK_PAYLOAD
+            close(w->fd);
+#else
+            sceNetSocketClose(w->fd);
+#endif
+        }
+        w->fd=-1; w->sock=-1;
         if(w->rbuf) memset(w->rbuf, 0, w->rcap);
         free(w->rbuf); w->rbuf=NULL; w->rcap=0; w->rlen=0; w->rpos=0;
             memset(&w->env, 0, sizeof w->env);

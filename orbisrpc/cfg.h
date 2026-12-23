@@ -42,6 +42,8 @@ typedef struct {
     int show_media;      /* 0: media apps are not posted at all */
     int show_homebrew;   /* 0: pkg-zone homebrew not posted; retro is
                               * deliberately unaffected (see is_homebrew_id) */
+    int join_button;       /* show the "Join orbisRPC" Discord button on every
+                            * presence activity (on by default) */
     int auto_update;       /* check GitHub releases once per boot, stage newer */
     int auto_update_install; /* install a verified newer release (digest + ELF +
                               * backup + safe-mode skip); 0 = check/notify only */

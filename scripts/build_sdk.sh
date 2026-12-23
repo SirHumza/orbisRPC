@@ -53,10 +53,9 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 CFLAGS="-O2 -Wall -DORBISRPC_SDK_PAYLOAD -Iorbisrpc -Ithird_party/mbedtls/include"
 echo "=== daemon sources (SDK) ==="
-for f in log cfg jsonlite b64 template bigapp fw pkgzone gamecache notify retro custom jsonstr status stats tmdb_crypto tmdb updater updater_http updater_util tls ws detect discord gwstate daemon compat lock supervise timesync art health main; do
-  # clock has no .c (header-only helper lives in compat.c); skip if missing
-  [ -f "orbisrpc/$f.c" ] || continue
-  "$CC" $CFLAGS -c -o "$OUT/$f.o" "orbisrpc/$f.c" || { echo "FAIL: $f"; exit 1; }
+for f in log cfg jsonlite b64 template bigapp fw pkgzone gamecache notify retro custom jsonstr status stats tmdb_crypto tmdb updater updater_http updater_util tls ws netresolve detect discord gwstate daemon compat lock supervise timesync art health main; do
+  [ -f "orbisrpc/$f.c" ] || { echo "FAIL: missing orbisrpc/$f.c"; exit 1; }
+  "$CC" $CFLAGS -Wextra -Wno-unused-parameter -c -o "$OUT/$f.o" "orbisrpc/$f.c" || { echo "FAIL: $f"; exit 1; }
 done
 echo "=== mbedtls (SDK, skip net_sockets/timing/entropy_poll) ==="
 for f in $(find third_party/mbedtls/library -name '*.c' ! -name 'net_sockets.c' ! -name 'timing.c' ! -name 'entropy_poll.c' | sort); do

@@ -17,6 +17,7 @@
 #include "art.h"
 #include "jsonlite.h"
 #include "detect.h"
+#include "cfg.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
@@ -836,6 +837,28 @@ jl_val_t *discord_build_activity(const char *state, const char *name,
      * intentionally not emitted. */
     (void)asset_playing;
     (void)small_art_url;
+    if(g_cfg.join_button){
+        /* Gateway op 3 PRESENCE_UPDATE shape (verified against Discord's
+         * documented activity object): buttons is an array of LABEL strings,
+         * while clickable targets live in metadata.button_urls. Sending
+         * {label,url} objects here makes Discord silently drop the whole
+         * activity, which is why the presence vanished with the first
+         * implementation. */
+        jl_val_t *btns = jl_new_array();
+        jl_val_t *urls = jl_new_array();
+        jl_val_t *meta = jl_new_object();
+        if(btns && urls && meta){
+            jl_arr_push(btns, jl_new_string("Join orbisRPC"));
+            jl_arr_push(urls, jl_new_string("https://discord.gg/BWEyfcT7ZQ"));
+            jl_obj_set(meta, "button_urls", urls);
+            jl_obj_set(act, "buttons", btns);
+            jl_obj_set(act, "metadata", meta);
+        } else {
+            if(meta) jl_free(meta);
+            if(urls) jl_free(urls);
+            if(btns) jl_free(btns);
+        }
+    }
     return act;
 }
 

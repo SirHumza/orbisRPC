@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <limits.h>
 #include <math.h>
 #include <unistd.h>
@@ -36,6 +37,7 @@ void cfg_defaults(cfg_t *c) {
     c->show_idle = 1;
     c->show_media = 1;
     c->show_homebrew = 1;
+    c->join_button = 1;
     c->auto_update = 1;
     c->auto_update_install = 1;
     strncpy(c->cover_url_template,
@@ -97,6 +99,44 @@ static void clamp_cfg(cfg_t *c){
         log_msg("config: token is still the SET_ME placeholder");
 }
 
+/* Discord tokens never contain whitespace or wrapping quotes, but copy/paste
+ * and JSON editors add them routinely. Clean the credential on load so one
+ * stray newline cannot turn a working token into a permanent 4004. */
+static void sanitize_token(char *t){
+    if(!t) return;
+    /* Canonicalize in a loop: paste noise can nest arbitrarily
+     * (quotes around "Bot ...", whitespace around quotes, ...). */
+    for(int pass = 0; pass < 4; pass++){
+        int changed = 0;
+        char *a = t;
+        while(*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+        if(a != t){ memmove(t, a, strlen(a) + 1); changed = 1; }
+        size_t n = strlen(t);
+        while(n > 0 && (t[n - 1] == ' ' || t[n - 1] == '\t' ||
+                        t[n - 1] == '\r' || t[n - 1] == '\n')) t[--n] = 0;
+        if(n > 4 && (!strncasecmp(t, "Bot ", 4) || !strncasecmp(t, "Bot\t", 4))){
+            memmove(t, t + 4, n - 3); changed = 1; continue;
+        }
+        if(n > 7 && (!strncasecmp(t, "Bearer ", 7) || !strncasecmp(t, "Bearer\t", 7))){
+            memmove(t, t + 7, n - 6); changed = 1; continue;
+        }
+        if(n >= 2 && ((t[0] == '"' && t[n - 1] == '"') ||
+                      (t[0] == '\'' && t[n - 1] == '\''))){
+            memmove(t, t + 1, n - 2);
+            t[n - 2] = 0;
+            changed = 1; continue;
+        }
+        if(!changed) break;
+    }
+    /* Strip internal whitespace/newlines (copy/paste line wraps). */
+    char *d = t;
+    for(char *s = t; *s; s++){
+        if(*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') continue;
+        *d++ = *s;
+    }
+    *d = 0;
+}
+
 static int duplicate_credential_key(const jl_val_t *root){
     static const char *const keys[] = { "token", "qos_token" };
     for(size_t i = 0; i < sizeof keys / sizeof keys[0]; i++){
@@ -155,7 +195,36 @@ int cfg_load(const char *path, cfg_t *c) {
             memcpy(next.f,o->str,o->strlen); next.f[o->strlen]=0; \
         } \
     } while(0)
-    STR("token", token);
+    /* Token is special: sanitize before the length check (a padded/quoted
+     * token may exceed the destination before cleanup), reject wrong types
+     * instead of silently falling back to SET_ME, and never accept an empty
+     * token after cleanup (which would overwrite a last-good config and leave
+     * the daemon idling on "no token"). */
+    o = jl_obj_get(root, "token");
+    if(o){
+        if(o->type != JL_STRING || !o->str || memchr(o->str, 0, o->strlen)){
+            jl_free(root);
+            log_msg("config field token is invalid");
+            return -1;
+        }
+        char scratch[1024];
+        if(o->strlen >= sizeof scratch){
+            jl_free(root);
+            log_msg("config field token is invalid or too long");
+            return -1;
+        }
+        memcpy(scratch, o->str, o->strlen);
+        scratch[o->strlen] = 0;
+        sanitize_token(scratch);
+        size_t sl = strlen(scratch);
+        if(sl == 0 || sl >= sizeof next.token){
+            jl_free(root);
+            log_msg("config field token is empty or invalid");
+            return -1;
+        }
+        memcpy(next.token, scratch, sl + 1);
+        memset(scratch, 0, sizeof scratch);
+    }
     STR("application_id", application_id);
     STR("art_base_url", art_base_url);
     STR("home_art", home_art);
@@ -205,6 +274,7 @@ int cfg_load(const char *path, cfg_t *c) {
     o = jl_obj_get(root, "show_idle");     if (o && o->type == JL_BOOL)   next.show_idle = (int)o->num;
     o = jl_obj_get(root, "show_media");    if (o && o->type == JL_BOOL)   next.show_media = (int)o->num;
     o = jl_obj_get(root, "show_homebrew"); if (o && o->type == JL_BOOL)   next.show_homebrew = (int)o->num;
+    o = jl_obj_get(root, "join_button");     if (o && o->type == JL_BOOL)   next.join_button = (int)o->num;
     o = jl_obj_get(root, "auto_update");     if (o && o->type == JL_BOOL)   next.auto_update = (int)o->num;
     o = jl_obj_get(root, "auto_update_install"); if (o && o->type == JL_BOOL) next.auto_update_install = (int)o->num;
     o = jl_obj_get(root, "debug");           if (o && o->type == JL_BOOL)   next.debug = (int)o->num;
@@ -300,6 +370,7 @@ int cfg_save(const char *path, const cfg_t *c) {
     jl_obj_set(r, "show_idle",     jl_new_bool(c->show_idle));
     jl_obj_set(r, "show_media",    jl_new_bool(c->show_media));
     jl_obj_set(r, "show_homebrew", jl_new_bool(c->show_homebrew));
+    jl_obj_set(r, "join_button",     jl_new_bool(c->join_button));
     jl_obj_set(r, "auto_update",     jl_new_bool(c->auto_update));
     jl_obj_set(r, "auto_update_install", jl_new_bool(c->auto_update_install));
     jl_obj_set(r, "cover_url_template", jl_new_string(c->cover_url_template));

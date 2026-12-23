@@ -921,6 +921,45 @@ static void test_cfg_titles(void) {
     assert(cfg_title(&c2, "CUSA11995", name, sizeof name) == 0);
     assert(!strcmp(name, "Marvel's Spider-Man"));
     assert(!strcmp(c2.home_art, "pslogo"));
+    /* copy/paste noise in the token is cleaned, never treated as a bad token */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"  \\\"abc.def.ghi\\\" \\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def.ghi"));
+    /* bot/bearer prefixes pasted from docs are stripped too */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"Bot abc.def\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def"));
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"Bearer  x.y.z\\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "x.y.z"));
+    /* nested noise: quotes around a prefixed token */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"\\\"Bot abc.def\\\"\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def"));
+    /* whitespace-only, empty and wrong-type tokens are rejected so a
+     * last-good credential is never overwritten with an unusable one */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"   \\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) != 0);
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":12345}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) != 0);
     /* missing titles object: zero overrides, lookup misses */
     f = fopen(path, "wb");
     assert(f);
@@ -943,6 +982,8 @@ static void test_cfg_titles(void) {
 }
 
 static void test_discord_builder(void) {
+    /* The Join orbisRPC button is on by default and carries the invite link. */
+    g_cfg.join_button = 1;
     /* game presence: name shown, raw ID nowhere visible, hover has the ID */
     jl_val_t *a = discord_build_activity("On PS4", "Marvel's Spider-Man","Playing on PlayStation 4","ps_logo_blue",NULL,
         "CUSA11995", "1536977374795538532", "https://x/icons/", NULL, NULL,
@@ -959,6 +1000,20 @@ static void test_discord_builder(void) {
     assert(v && v->type == JL_NUMBER && (int)v->num == 0);
     v = jl_obj_get(a, "platform");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "ps4"));
+    {
+        const jl_val_t *btns = jl_obj_get(a, "buttons");
+        assert(btns && btns->type == JL_ARRAY);
+        const jl_val_t *b0 = jl_arr_at(btns, 0);
+        assert(b0 && b0->type == JL_STRING);
+        assert(!strcmp(b0->str, "Join orbisRPC"));
+        const jl_val_t *meta = jl_obj_get(a, "metadata");
+        assert(meta && meta->type == JL_OBJECT);
+        const jl_val_t *urls = jl_obj_get(meta, "button_urls");
+        assert(urls && urls->type == JL_ARRAY);
+        const jl_val_t *u0 = jl_arr_at(urls, 0);
+        assert(u0 && u0->type == JL_STRING);
+        assert(!strcmp(u0->str, "https://discord.gg/BWEyfcT7ZQ"));
+    }
     const jl_val_t *ts = jl_obj_get(a, "timestamps");
     assert(ts && ts->type == JL_OBJECT);
     v = jl_obj_get(ts, "start");
@@ -1005,6 +1060,12 @@ static void test_discord_builder(void) {
         NULL, NULL, NULL, 0, "");
     assert(a);
     assert(jl_obj_get(a, "assets") == NULL);
+    jl_free(a);
+    g_cfg.join_button = 0;
+    a = discord_build_activity("On PS4", "PlayStation 4","Idling on Home Menu",NULL,NULL, "home", "app",
+        NULL, NULL, NULL, 0, "");
+    assert(a);
+    assert(jl_obj_get(a, "buttons") == NULL);
     jl_free(a);
     /* NULL name rejected */
     assert(discord_build_activity(NULL, NULL,"Idling on Home Menu",NULL,NULL, "home", "app", NULL, NULL, NULL, 0, "") == NULL);
@@ -1754,6 +1815,7 @@ static void test_show_flags(void) {
     assert(c.show_idle     == 1);
     assert(c.show_media    == 1);
     assert(c.show_homebrew == 1);
+    assert(c.join_button    == 1);
 
     /* is_homebrew_id: the pkg-zone namespace */
     assert(is_homebrew_id("LAPY20009") == 1);   /* payload-dir homebrew */

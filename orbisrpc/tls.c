@@ -108,7 +108,9 @@ static int net_recv(void *ctx, unsigned char *b, size_t n){
 #endif
 }
 
-tls_ctx_t *tls_start(int fd, const char *host){
+tls_ctx_t *tls_start_timeout(int fd, const char *host, int timeout_s){
+    if(timeout_s < 1) timeout_s = 1;
+    if(timeout_s > 60) timeout_s = 60;
     tls_ctx_t *t = (tls_ctx_t *)calloc(1, sizeof *t);
     if(!t) return NULL;
     t->fd = fd;
@@ -170,7 +172,7 @@ tls_ctx_t *tls_start(int fd, const char *host){
 
     log_msg("tls: handshake start");
     {
-        int64_t dl = orbis_mono_s() + 15;
+        int64_t dl = orbis_mono_s() + timeout_s;
         extern int daemon_stop_requested(void) __attribute__((weak));
         for(;;){
             if(daemon_stop_requested && daemon_stop_requested()){ log_msg("tls: aborted (stop)"); goto fail; }
@@ -212,6 +214,10 @@ fail:
     return NULL;
 }
 
+tls_ctx_t *tls_start(int fd, const char *host){
+    return tls_start_timeout(fd, host, 15);
+}
+
 int tls_read(tls_ctx_t *t, void *buf, size_t cap){
     if(!t || !buf || cap == 0) return -1;
     int r = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, cap);
@@ -222,11 +228,11 @@ int tls_read(tls_ctx_t *t, void *buf, size_t cap){
     return -1;
 }
 
-int tls_write(tls_ctx_t *t, const void *buf, size_t len){
+int tls_write_deadline(tls_ctx_t *t, const void *buf, size_t len,
+                       int64_t deadline_s){
     if(!t || (!buf && len)) return -1;
     const unsigned char *p = (const unsigned char *)buf;
     size_t done = 0;
-    int64_t dl = orbis_mono_s() + 10;
     while(done < len){
         int r = mbedtls_ssl_write(&t->ssl, p + done, len - done);
         if(r > 0){ done += (size_t)r; continue; }
@@ -234,10 +240,14 @@ int tls_write(tls_ctx_t *t, const void *buf, size_t len){
             log_msg("tls: write fail %d", r);
             return -1;
         }
-        if(orbis_mono_s() > dl){ log_msg("tls: write timeout"); return -1; }
+        if(orbis_mono_s() >= deadline_s){ log_msg("tls: write timeout"); return -1; }
         usleep(10000);
     }
     return (int)done;
+}
+
+int tls_write(tls_ctx_t *t, const void *buf, size_t len){
+    return tls_write_deadline(t, buf, len, orbis_mono_s() + 10);
 }
 
 void tls_free(tls_ctx_t *t){

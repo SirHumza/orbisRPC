@@ -156,6 +156,15 @@ void log_msg(const char *fmt, ...) {
     log_unlock();
 }
 
+void log_recover_after_fault(void){
+    g_log_lock = 0;
+    if(g_log && g_log != stderr){
+        fclose(g_log);
+        g_log = NULL;
+    }
+    if(!g_log) g_log = open_log(s_open_path[0] ? s_open_path : NULL);
+}
+
 void log_close(void) {
     if (g_log && g_log != stderr) fclose(g_log);
     g_log = NULL;

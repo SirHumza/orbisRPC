@@ -8,6 +8,7 @@
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include "tls.h"
 #include "updater_http.h"
+#include "netresolve.h"
 #include <sys/socket.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -126,30 +127,9 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
     snprintf(host, sizeof host, "%s", PKGZONE_HOST);
     snprintf(path, sizeof path, "/details/%s", title_id);
 
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(host, "443", &hints, &res) != 0 || !res){
-        log_msg("pkgzone: dns fail for %s", host);
-        if(res) freeaddrinfo(res);
-        return -1;
-    }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if(fd < 0){ freeaddrinfo(res); log_msg("pkgzone: socket fail errno=%d", errno); return -1; }
-    if(connect(fd, res->ai_addr, (unsigned)res->ai_addrlen) != 0){
-        int e = errno;
-        freeaddrinfo(res);
-        close(fd);
-        log_msg("pkgzone: connect %s:443 fail errno=%d", host, e);
-        return -1;
-    }
-    freeaddrinfo(res);
-
-    tls_ctx_t *t = tls_start(fd, host);
-    if(!t){
-        close(fd);
-        log_msg("pkgzone: tls handshake failed (see tls: lines above)");
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(host, 443, 5, 12, 0, &t, NULL) != 0){
+        log_msg("pkgzone: connect/tls fail for %s", host);
         return -1;
     }
 

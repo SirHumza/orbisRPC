@@ -57,6 +57,7 @@ about it, so a game underneath keeps showing. Exception: with
 | `show_idle` | `true` | Home screen, Settings, browser presence. |
 | `show_media` | `true` | Media apps (Netflix, YouTube, Plex…) as `Watching`. |
 | `show_homebrew` | `true` | Homebrew titles. Retro classics (PS1/PS2/PSP) are **not** affected. |
+| `join_button` | `true` | The **Join orbisRPC** button on every Discord activity, linking to the community Discord. |
 
 ## Sources & art
 

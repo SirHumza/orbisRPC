@@ -15,6 +15,7 @@
 #include "../orbisrpc/ws_frame.c"
 #include "../orbisrpc/gwstate.c"
 
+cfg_t g_cfg;
 static int64_t fake_now;
 static int sent;
 static int pongs;

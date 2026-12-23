@@ -13,6 +13,7 @@
 #include "updater_http.h"
 #include "b64.h"
 #include "clock.h"
+#include "netresolve.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -104,24 +105,9 @@ static void art_cache_put(const char *url, const char *mp){
 static int art_post(const char *app_id, const char *token, const char *url,
                     char *out_body, size_t body_cap, size_t *out_len){
 #ifdef ORBISRPC_SDK_PAYLOAD
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(ART_HOST, "443", &hints, &res) != 0 || !res) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(fd < 0){ freeaddrinfo(res); return -1; }
-    struct timeval tv = { ART_DEADLINE_S, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) < 0){
-        close(fd); freeaddrinfo(res); return -1;
-    }
-    freeaddrinfo(res);
-    {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(ART_HOST, 443, 5, ART_DEADLINE_S, 1, &t, NULL) != 0)
+        return -1;
 #else
     /* Host test build: no transport here (parse path still testable). */
     (void)app_id; (void)token; (void)url;
@@ -129,15 +115,6 @@ static int art_post(const char *app_id, const char *token, const char *url,
     return -1;
 #endif
 #if defined(ORBISRPC_SDK_PAYLOAD) || defined(__PS4__)
-    tls_ctx_t *t = tls_start(fd, ART_HOST);
-    if(!t){
-#ifdef ORBISRPC_SDK_PAYLOAD
-        close(fd);
-#else
-        sceNetSocketClose(fd);
-#endif
-        return -1;
-    }
     char payload[768];
     /* Escape the URL for JSON (quotes/backslashes are rare but a raw
      * unescaped body is a 400 and silent no-art). */

@@ -25,7 +25,8 @@ int mbedtls_platform_entropy_poll(void *data, unsigned char *out,
     if(fd < 0) return -1;
     size_t got = 0;
     while(got < len){
-        long r = read(fd, (char *)out + got, len - got);
+        ssize_t r = read(fd, (char *)out + got, len - got);
+        if(r < 0 && errno == EINTR) continue; /* signal delivery, not failure */
         if(r <= 0){ close(fd); return -1; }
         got += (size_t)r;
     }
@@ -35,9 +36,16 @@ int mbedtls_platform_entropy_poll(void *data, unsigned char *out,
 }
 
 int64_t orbis_mono_s(void){
+#if defined(__PS4__) || (defined(__FreeBSD__) && !defined(__APPLE__))
+    extern unsigned long long sceKernelGetProcessTime(void);
+    return (int64_t)(sceKernelGetProcessTime() / 1000000ull);
+#else
     struct timespec ts;
-    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return (int64_t)time(NULL);
-    return (int64_t)ts.tv_sec;
+#if defined(CLOCK_MONOTONIC)
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (int64_t)ts.tv_sec;
+#endif
+    return (int64_t)time(NULL);
+#endif
 }
 
 int compat_set_clock(int64_t unix_time){

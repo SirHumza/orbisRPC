@@ -18,6 +18,7 @@
 #include "log.h"
 #include "clock.h"
 #include "fsutil.h"
+#include "netresolve.h"
 #include <errno.h>
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include "tls.h"
@@ -176,28 +177,12 @@ static void custom_store_file(const char *buf, size_t len){
 static int custom_fetch_scan(const char *pat, custom_entry_t *out){
     int64_t now = orbis_mono_s();
     if(s_fetch_backoff_until && now < s_fetch_backoff_until) return -1;
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(CUSTOM_HOST, "443", &hints, &res) != 0 || !res){
-        if(res) freeaddrinfo(res);
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(CUSTOM_HOST, 443, 5, CUSTOM_DEADLINE_S,
+                              0, &t, NULL) != 0){
         s_fetch_backoff_until = now + CUSTOM_FETCH_BACKOFF_S;
         return -1;
     }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if(fd < 0){ freeaddrinfo(res); s_fetch_backoff_until = now + CUSTOM_FETCH_BACKOFF_S; return -1; }
-    struct timeval tv = { .tv_sec = CUSTOM_DEADLINE_S, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) != 0){
-        freeaddrinfo(res); close(fd);
-        s_fetch_backoff_until = now + CUSTOM_FETCH_BACKOFF_S;
-        return -1;
-    }
-    freeaddrinfo(res);
-
-    tls_ctx_t *t = tls_start(fd, CUSTOM_HOST);
-    if(!t){ close(fd); s_fetch_backoff_until = now + CUSTOM_FETCH_BACKOFF_S; return -1; }
 
     char req[512];
     int rl = snprintf(req, sizeof req,

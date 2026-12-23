@@ -5,6 +5,7 @@ linkage (daemon-world libs only). Exit nonzero on any failure.
 Honest about what is host-verified (logic/contracts) vs hardware-only
 (presence display, loaders, Rest Mode)."""
 import os
+import json
 import re
 import subprocess
 import sys
@@ -35,6 +36,9 @@ cfg = src("config/config.json")
 check("install/template-has-no-token", "SET_ME" in cfg)
 check("install/art-pack-default", "orbisrpc-host" in cfg)
 check("install/update-keys", "auto_update_install" in cfg and "cover_url_template" in cfg and "auto_update_install" in src("installer/carrykeys.h"))
+for _rel in ("config/config.json", "installer/assets/config.json"):
+    _c = json.loads(open(os.path.join(ROOT, _rel)).read())
+    check("install/carry-join-button:" + _rel, _c.get("join_button") is True)
 # 2b. no Discord-session-shaped token anywhere the PKG or repo ships.
 # Fatal when ORBISRPC_STRICT_SECRETS=1 (CI); a local working copy may hold
 # a dev token and gets a warning instead.
@@ -113,6 +117,7 @@ check("presence/no-small-badge", 'small_image' not in disc)
 check("presence/reconcile-configurable", 'g_cfg.presence_reconcile_s' in d and '>= 900' not in d and 'presence_reconcile_s' in src("orbisrpc/cfg.h") and 'presence_reconcile_s' in src("orbisrpc/cfg.c"))
 check("presence/template-module", os.path.exists(os.path.join(ROOT, "orbisrpc", "template.c")))
 check("presence/platform-header", '"ps4"' in disc)
+check("presence/join-button-default", "join_button" in src("orbisrpc/cfg.h") and "join_button = 1" in src("orbisrpc/cfg.c") and "Join orbisRPC" in disc and "discord.gg/BWEyfcT7ZQ" in disc and "button_urls" in disc and "join_button" in cfg)
 check("presence/queued-is-accepted", "accepted and queued" in src("orbisrpc/discord.h") and 'pr >= 0' in d and 'hpr >= 0' in d)
 check("discord/close-codes-current", "discord_close_code_rc" in disc and disc.count("discord_close_code_rc(code)") == 3 and "rc == -4" in d and "tr == -4" in d and "rc == -5" in d and "tr == -5" in d)
 check("auth/caps-web-current", "1767421u" in src("orbisrpc/discord.h") and "698700" in src("orbisrpc/discord.h") and "Chrome/150.0.0.0" in src("orbisrpc/discord.h"))

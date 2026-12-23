@@ -10,8 +10,11 @@
 #define LOCK_HEARTBEAT_S 5
 /* 0 acquired, 1 live peer holds it (stand down), -1 error/retry. */
 int lock_acquire(void);
-/* Refresh the lock mtime; no-op when not held or within LOCK_HEARTBEAT_S. */
+/* Refresh the lock mtime; no-op when not held or within LOCK_HEARTBEAT_S.
+ * Marks the lock lost if a successor has taken over. */
 void lock_heartbeat(void);
+/* 1 while this process still owns the lock. */
+int lock_is_held(void);
 void lock_release(void);
 /* Pure predicate for tests: 1 when a lock of `age_s` seconds is stale. */
 int lock_is_stale(long age_s);

@@ -15,7 +15,7 @@ MBEDTLS_DIR := ../third_party/mbedtls/library
 # POSIX-only mbedTLS modules are excluded from the payload-compatible host link.
 MBEDTLS_SRCS := $(filter-out $(MBEDTLS_DIR)/net_sockets.c $(MBEDTLS_DIR)/timing.c $(MBEDTLS_DIR)/entropy_poll.c,$(wildcard $(MBEDTLS_DIR)/*.c))
 
-ORBIS_SRCS := ../orbisrpc/jsonlite.c ../orbisrpc/b64.c ../orbisrpc/template.c ../orbisrpc/tmdb_crypto.c ../orbisrpc/updater_util.c ../orbisrpc/art.c ../orbisrpc/log.c ../orbisrpc/health.c ../orbisrpc/compat.c ../orbisrpc/cfg.c ../orbisrpc/discord.c ../orbisrpc/bigapp.c ../orbisrpc/pkgzone.c ../orbisrpc/gamecache.c ../orbisrpc/fw.c ../orbisrpc/notify.c ../orbisrpc/retro.c ../orbisrpc/custom.c ../orbisrpc/jsonstr.c ../orbisrpc/timesync.c ../orbisrpc/supervise.c ../orbisrpc/lock.c ../orbisrpc/status.c ../orbisrpc/stats.c
+ORBIS_SRCS := ../orbisrpc/jsonlite.c ../orbisrpc/b64.c ../orbisrpc/template.c ../orbisrpc/tmdb_crypto.c ../orbisrpc/updater_util.c ../orbisrpc/art.c ../orbisrpc/log.c ../orbisrpc/health.c ../orbisrpc/compat.c ../orbisrpc/cfg.c ../orbisrpc/discord.c ../orbisrpc/bigapp.c ../orbisrpc/pkgzone.c ../orbisrpc/gamecache.c ../orbisrpc/fw.c ../orbisrpc/notify.c ../orbisrpc/retro.c ../orbisrpc/custom.c ../orbisrpc/jsonstr.c ../orbisrpc/timesync.c ../orbisrpc/netresolve.c ../orbisrpc/supervise.c ../orbisrpc/lock.c ../orbisrpc/status.c ../orbisrpc/stats.c
 INST_SRCS := ../installer/icfg.c ../installer/jsonlite.c
 ORBIS_OBJS := $(patsubst ../orbisrpc/%.c,$(OBJDIR)/orbis_%.o,$(ORBIS_SRCS))
 INST_OBJS := $(patsubst ../installer/%.c,$(OBJDIR)/inst_%.o,$(INST_SRCS))
@@ -32,18 +32,20 @@ ASAN_OBJS := $(ASAN_OBJDIR)/test_utils.o $(ASAN_ORBIS_OBJS) $(ASAN_MBEDTLS_OBJS)
 
 all: $(TARGET)
 
-test: $(TARGET) test_icfg $(SAFETY_BINS)
+test: $(TARGET) test_icfg netresolve_unit $(SAFETY_BINS)
 	./$(TARGET)
 	./test_icfg
+	./netresolve_unit
 	@for t in $(SAFETY_BINS); do ./$$t || exit $$?; done
 
 $(TARGET): $(TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $(TEST_OBJS) -lm
 
-asan: $(ASAN_OBJS) test_icfg_asan $(ASAN_SAFETY_BINS)
+asan: $(ASAN_OBJS) test_icfg_asan $(ASAN_SAFETY_BINS) netresolve_unit_asan
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -o test_utils_asan $(ASAN_OBJS) -lm
 	./test_utils_asan
 	./test_icfg_asan
+	./netresolve_unit_asan
 	@for t in $(ASAN_SAFETY_BINS); do ./$$t || exit $$?; done
 
 $(OBJDIR):
@@ -97,8 +99,15 @@ test_icfg: $(OBJDIR)/test_icfg.o $(INST_OBJS)
 test_icfg_asan: $(ASAN_OBJDIR)/test_icfg.o $(ASAN_INST_OBJS)
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -o $@ $(ASAN_OBJDIR)/test_icfg.o $(ASAN_INST_OBJS) -lm
 
+# Pure parser/normalizer stress harness (ASAN/UBSAN in `make asan`).
+netresolve_unit: test_netresolve_unit.c ../orbisrpc/netresolve.c ../orbisrpc/netresolve.h ../orbisrpc/tls.h
+	$(CC) $(CFLAGS) -DORBISRPC_NETRESOLVE_TEST -o $@ test_netresolve_unit.c ../orbisrpc/netresolve.c -lm
+
+netresolve_unit_asan: test_netresolve_unit.c ../orbisrpc/netresolve.c ../orbisrpc/netresolve.h ../orbisrpc/tls.h
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) -DORBISRPC_NETRESOLVE_TEST -o $@ test_netresolve_unit.c ../orbisrpc/netresolve.c -lm
+
 clean:
-	rm -rf $(TARGET) test_utils_asan test_icfg test_icfg_asan $(OBJDIR) $(ASAN_OBJDIR) *.o
+	rm -rf $(TARGET) test_utils_asan test_icfg test_icfg_asan netresolve_unit netresolve_unit_asan $(OBJDIR) $(ASAN_OBJDIR) *.o
 
 # Standalone protocol/persistence and installer safety regressions.
 $(OBJDIR)/gateway_safety: test_gateway_safety.c ../orbisrpc/discord.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c ../orbisrpc/gwstate.c $(HDRS) | $(OBJDIR)
@@ -117,7 +126,7 @@ $(ASAN_OBJDIR)/installer_safety: test_installer_safety.cpp ../installer/settings
 
 $(OBJDIR)/inst_icfg.o $(ASAN_OBJDIR)/inst_icfg.o: ../orbisrpc/config_lock.h
 
-$(OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c $(HDRS) | $(OBJDIR)
-	$(CC) $(CFLAGS) -Wno-unused-variable -o $@ $<
-$(ASAN_OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c $(HDRS) | $(ASAN_OBJDIR)
-	$(CC) $(CFLAGS) $(ASAN_FLAGS) -Wno-unused-variable -o $@ $<
+$(OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/netresolve.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c $(HDRS) | $(OBJDIR)
+	$(CC) $(CFLAGS) -DORBISRPC_SDK_PAYLOAD -o $@ $< ../orbisrpc/netresolve.c
+$(ASAN_OBJDIR)/ws_safety: test_ws_safety.c ../orbisrpc/ws.c ../orbisrpc/netresolve.c ../orbisrpc/ws_env.c ../orbisrpc/ws_frag.c ../orbisrpc/ws_frame.c $(HDRS) | $(ASAN_OBJDIR)
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) -DORBISRPC_SDK_PAYLOAD -o $@ $< ../orbisrpc/netresolve.c

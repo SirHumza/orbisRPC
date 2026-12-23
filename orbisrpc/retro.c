@@ -5,6 +5,7 @@
 #include <errno.h>
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include "tls.h"
+#include "netresolve.h"
 #include <sys/socket.h>
 #include <netdb.h>
 #include <sys/time.h>
@@ -142,25 +143,10 @@ int retro_extract(const char *p, size_t len, const char *pat,
 static int retro_fetch_scan(const char *path, const char *pat,
                             char *name, size_t name_cap,
                             char *url, size_t url_cap){
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(RETRO_HOST, "443", &hints, &res) != 0 || !res){
-        if(res) freeaddrinfo(res);
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(RETRO_HOST, 443, 5, RETRO_DEADLINE_S,
+                              0, &t, NULL) != 0)
         return -1;
-    }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if(fd < 0){ freeaddrinfo(res); return -1; }
-    struct timeval tv = { .tv_sec = RETRO_DEADLINE_S, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) != 0){
-        freeaddrinfo(res); close(fd); return -1;
-    }
-    freeaddrinfo(res);
-
-    tls_ctx_t *t = tls_start(fd, RETRO_HOST);
-    if(!t){ close(fd); return -1; }
 
     char req[512];
     int rl = snprintf(req, sizeof req,

@@ -17,6 +17,7 @@
 #include "log.h"
 #include "fsutil.h"
 #include "notify.h"
+#include "netresolve.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -92,29 +93,16 @@ static int upd_net(void){
 #endif
 }
 
+#ifndef ORBISRPC_SDK_PAYLOAD
 static int upd_connect(const char *host, int port){
     if(upd_net() < 0) return -1;
 #ifdef ORBISRPC_SDK_PAYLOAD
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
+    int fd = netresolve_connect(host, port, 5);
+    if(fd < 0){ log_msg("updater: connect/dns fail for %s", host); return -1; }
     {
-        char portbuf[16];
-        snprintf(portbuf, sizeof portbuf, "%d", port);
-        if(getaddrinfo(host, portbuf, &hints, &res) != 0 || !res){
-            log_msg("updater: dns fail");
-            return -1;
-        }
+        struct timeval tv = { .tv_sec = UPD_DEADLINE_S, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(fd < 0){ freeaddrinfo(res); return -1; }
-    struct timeval tv = { .tv_sec = UPD_DEADLINE_S, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) < 0){
-        close(fd); freeaddrinfo(res); return -1;
-    }
-    freeaddrinfo(res);
     {
         int fl = fcntl(fd, F_GETFL, 0);
         if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -145,6 +133,7 @@ static int upd_connect(const char *host, int port){
     return fd;
 #endif
 }
+#endif /* !ORBISRPC_SDK_PAYLOAD */
 
 /* HTTPS GET with real HTTP semantics (bounded):
  *   status line + headers (cap UPD_HDR_MAX) + Content-Length or
@@ -159,17 +148,17 @@ static char *https_get_once(const char *host, const char *path,
     if(out_len) *out_len = 0;
     if(out_location && loc_cap) out_location[0] = 0;
     if(!upd_host_allowed(host)){ log_msg("updater: host refused (%s)", host); return NULL; }
+#ifdef ORBISRPC_SDK_PAYLOAD
+    if(upd_net() < 0) return NULL;
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(host, 443, 5, UPD_DEADLINE_S, 1, &t, NULL) != 0)
+        return NULL;
+#else
     int fd = upd_connect(host, 443);
     if(fd < 0) return NULL;
     tls_ctx_t *t = tls_start(fd, host);
-    if(!t){
-#ifdef ORBISRPC_SDK_PAYLOAD
-        close(fd);
-#else
-        sceNetSocketClose(fd);
+    if(!t){ sceNetSocketClose(fd); return NULL; }
 #endif
-        return NULL;
-    }
     char req[3072];
     int rl = snprintf(req, sizeof req,
         "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: orbisRPC/%s\r\nAccept: */*\r\nConnection: close\r\n\r\n",
@@ -488,12 +477,16 @@ int updater_check_install(char *newer_out, size_t newer_cap,
         return -1;
     }
     int a_ok = 1, b_ok = 1;
-    if(have_a && upd_stage_write(UPD_PAYLOAD_A, asset, alen) != 0) a_ok = 0;
+    /* Always write the canonical path, even if it did not exist yet: the
+     * relaunch and payload.ini both point at it. */
+    if(upd_stage_write(UPD_PAYLOAD_A, asset, alen) != 0) a_ok = 0;
     if(a_ok && have_b && upd_stage_write(UPD_PAYLOAD_B, asset, alen) != 0){
         b_ok = 0;
         if(have_a){
             /* restore first payload from backup; ignore failure (backup kept) */
             (void)upd_copy_file(bak_a, UPD_PAYLOAD_A);
+        } else {
+            (void)remove(UPD_PAYLOAD_A);
         }
     }
     if(!a_ok || !b_ok){
