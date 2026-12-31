@@ -1,8 +1,14 @@
-# Installer (orbisRPC Setup, `ORPC00001`)
+# Installer (orbisRPC Setup, `ORPC00001`) — legacy, not shipped
 
-The PS4 side ships as one app: **orbisRPC Setup**. It installs the daemon
-payload, holds the settings UI, updates, and uninstalls. Title ID `ORPC00001`,
-content ID `IV0000-ORPC00001_00-ORBISRPCSETUP000`.
+> **Status: legacy / not distributed.** Releases ship the standalone
+> `orbisRPC.elf` (older GoldHEN / elfldr) and `orbisRPC.bin` (GoldHEN 14+);
+> install by copying the matching file to `/data/payloads/`. The Setup PKG is
+> no longer built by CI or attached to releases. This document describes the
+> installer source that remains in the tree.
+
+The installer app is **orbisRPC Setup**: it installs the daemon payload, holds
+the settings UI, updates, and uninstalls. Title ID `ORPC00001`, content ID
+`IV0000-ORPC00001_00-ORBISRPCSETUP000`.
 
 Source lives in [`installer/`](../installer), built by the root
 [`Makefile`](../Makefile).
@@ -70,19 +76,24 @@ them.
   which inverts the whole wizard.
 - No branch returns to start; cancel and skip always move forward.
 - The setup app checks GitHub releases and can download an accepted update.
-  The daemon only notifies about a newer release; it does not replace itself.
+  The daemon can also self-update when `auto_update_install` is true: it
+  verifies the allowlisted `orbisRPC.elf` asset (size, ELF header, release
+  `sha256:` digest), backs up both payload files to timestamped `.bak-*`
+  copies, atomically replaces them and reloads. `auto_update_install=false`
+  keeps check-and-notify only.
 
 ## Building
 
 ```bash
 export OO_PS4_TOOLCHAIN="$HOME/OpenOrbis-PS4-Toolchain"
-make installer        # or `make all` for payload + PKG
+make payload          # shipped artifact: output/orbisRPC-<version>.elf
+make installer        # legacy Setup PKG (not shipped)
 ```
 
 | Target | Output |
 |---|---|
-| `make all` | `output/orbisRPC-<version>.elf` + `output/orbisRPC-<version>.pkg` |
-| `make installer` | `output/orbisRPC-<version>.pkg` |
+| `make` / `make all` | `output/orbisRPC-<version>.elf` (payload only) |
+| `make installer` | legacy `output/orbisRPC-<version>.pkg` |
 | `make elf` | compile + link only, no packaging |
 | `make gfx` | `installer/artwork/*.png` → `installer/assets/images/*.bmp` |
 
@@ -90,8 +101,8 @@ The version comes from `VERSION` at the top of the [`Makefile`](../Makefile),
 and is stamped into the output filenames.
 
 `make installer` stages `build-sdk/orbisrpc_sdk.elf` into
-`installer/assets/orbisRPC.elf` first — run `make payload` (or `make all`) at
-least once beforehand, or staging fails with a clear error. Staging refuses to
+`installer/assets/orbisRPC.elf` first — run `make payload` at least once
+beforehand, or staging fails with a clear error. Staging refuses to
 run if any *other* `.elf` is sitting in `installer/assets/`, because `pkg.gp4`
 is a checked-in file and a stray entry there would ship forever.
 

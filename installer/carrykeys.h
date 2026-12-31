@@ -25,6 +25,9 @@
 	"show_firmware", \
 	"show_idle", \
 	"show_media", \
-	"show_homebrew"
+	"show_homebrew", \
+	"auto_update_install", \
+	"join_button", \
+	"cover_url_template"
 
 #endif

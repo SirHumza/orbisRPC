@@ -49,47 +49,38 @@ jobs:
           echo "$NEEDED" | grep -q libSceSystemService.sprx || { echo "missing libSceSystemService (foreground detection)"; exit 1; }
           if echo "$NEEDED" | grep -q 'libkernel\.so'; then echo "FORBIDDEN: app-world libkernel.so"; exit 1; fi
           echo "linkage OK"
-      - name: install OpenOrbis packaging toolchain
+      - name: stage release artifacts
         run: |
-          python3 -m pip install --user pillow
-          sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
-          mkdir -p "$HOME/OpenOrbis-PS4-Toolchain"
-          curl -fsSL --retry 3 \
-            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
-            | tar -xz --strip-components=2 -C "$HOME/OpenOrbis-PS4-Toolchain"
-          ./scripts/setup-pkgtool-openssl.sh
-      - name: build Setup PKG
-        run: |
-          export OO_PS4_TOOLCHAIN="$HOME/OpenOrbis-PS4-Toolchain"
-          export PS4_PAYLOAD_SDK="$HOME/ps4-payload-sdk"
-          export PS4_SDK_SRC="$GITHUB_WORKSPACE/sdk"
-          make installer
           cp build-sdk/orbisrpc_sdk.elf orbisRPC.elf
-          cp output/orbisRPC-1.1.pkg orbisRPC-setup-1.1.pkg
           test -s orbisRPC.elf
-          test -s orbisRPC-setup-1.1.pkg
+          python3 scripts/build_bin.py build-sdk/orbisrpc_sdk.elf orbisRPC.bin
+          test -s orbisRPC.bin
+          sha256sum orbisRPC.elf > orbisRPC.elf.sha256
+          sha256sum orbisRPC.bin > orbisRPC.bin.sha256
       - name: publish release assets
         uses: softprops/action-gh-release@v3
         with:
           files: |
+            orbisRPC.bin
+            orbisRPC.bin.sha256
             orbisRPC.elf
-            orbisRPC-setup-1.1.pkg
+            orbisRPC.elf.sha256
           generate_release_notes: true
           body: |
-            ## Recommended install: standalone payload
+            ## Install
 
-            Download `orbisRPC.elf` and copy it to `/data/payloads/orbisRPC.elf` on your jailbroken PS4. Launch it with your GoldHEN payload loader. On first launch, follow the [token setup guide](https://github.com/SirHumza/orbisRPC/blob/main/docs/TOKEN_SETUP.md).
+            **GoldHEN 14+:** download `orbisRPC.bin` and copy it to `/data/payloads/orbisRPC.bin` on your jailbroken PS4 (create the folder if it does not exist). The plain `.elf` can exit silently on newer GoldHEN builds; the `.bin` wraps the same payload for those loaders.
 
-            For updates, replace the `.elf` and keep `/data/orbisRPC/config.json` so your settings and token remain in place.
+            **Older GoldHEN / elfldr:** download `orbisRPC.elf` and copy it to `/data/payloads/orbisRPC.elf`.
 
-            ## Optional Setup PKG
+            Launch it with your GoldHEN payload loader (or elfldr) and keep only **one** launch method (manual launch or one auto-run entry). On first launch, follow the [token setup guide](https://github.com/SirHumza/orbisRPC/blob/main/docs/TOKEN_SETUP.md) — it now also copies the `web_identity` block matching the browser that minted your token, which fixes 4004 rejections from Windows/Edge/Brave/etc.
 
-            `orbisRPC-setup-1.1.pkg` installs the graphical Setup app, which can install, configure, update, and uninstall the payload.
+            For updates, replace the payload and keep `/data/orbisRPC/config.json` so your settings and token remain in place. The old Setup PKG is no longer shipped.
 
-            ## Version 1.1
+            ## Version 1.2-beta
 
-            Improves gateway heartbeats and reconnect recovery, hardens WebSocket frame and credential validation, protects configuration during reloads and updates, and adds broader installer and daemon regression coverage.
+            Matches the Discord web identity (configurable `web_identity`; fixes most 4004 token rejections), preserves READY token rotation and QoS state, adds TCP-Date/NTP clock fallback and DoH/DNS resilience, hardens the single-instance lock heartbeat, improves title/cover detection plus updater verification and recovery, and adds the GoldHEN 14+ `.bin` wrapper.
 
-            Firmware support: 5.05–14.04; hardware testing: 9.00–13.52. See the [troubleshooting guide](https://github.com/SirHumza/orbisRPC/blob/main/docs/TROUBLESHOOTING.md) or [join the Discord](https://discord.gg/BWEyfcT7ZQ).
+            Firmware support: 5.05–14.04 (SDK offsets through 14.04; hardware-tested 9.00–13.52, 14.02/14.04 need tester confirmation). See the [troubleshooting guide](https://github.com/SirHumza/orbisRPC/blob/main/docs/TROUBLESHOOTING.md) or [join the Discord](https://discord.gg/BWEyfcT7ZQ).
 
             orbisRPC uses a Discord user session token. Review [the security notes](https://github.com/SirHumza/orbisRPC/blob/main/SECURITY.md) before use; never share the token or config file.

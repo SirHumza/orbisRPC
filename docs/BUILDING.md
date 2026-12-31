@@ -5,8 +5,9 @@
 - Linux or macOS with `clang-18`, `lld-18`, `llvm-18`.
 - Make sure `llvm-config` and `ld.lld` from that LLVM installation are on
   `PATH`; if `llvm-config` has a versioned name, set `LLVM_CONFIG` to its path.
-- The [OpenOrbis PS4 toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)
-  for the Setup app — `OO_PS4_TOOLCHAIN`.
+- Optional only for the legacy Setup PKG target (`make installer`, not
+  shipped): the [OpenOrbis PS4 toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)
+  in `OO_PS4_TOOLCHAIN`. The shipped payload does not need it.
 - The ps4-payload-sdk **built from git** — never the release ZIP. The
   SDK's CRT gates startup on a per-firmware table (`crt/patch.c`), and the
   v0.9 ZIP predates the 13.52 and 14.xx offsets, so a ZIP-built payload dies before
@@ -24,33 +25,30 @@ export PS4_SDK_SRC="$HOME/ps4-payload-sdk-src"
 
 | Target | Builds | Output |
 |---|---|---|
-| `make all` | payload → stage into `installer/assets/` → package | `output/orbisRPC-<version>.elf` + `output/orbisRPC-<version>.pkg` |
-| `make payload` | daemon payload only | `output/orbisRPC-<version>.elf` |
-| `make installer` | Setup PKG only | `output/orbisRPC-<version>.pkg` |
-| `make pkg` | stage + package, no payload build | — |
-| `make elf` | app compile + link, no packaging | — |
-| `make gfx` | `installer/artwork/*.png` → `assets/images/*.bmp` | — |
+| `make` / `make all` | daemon payload + GoldHEN `.bin` wrapper | `output/orbisRPC-<version>.elf` + `output/orbisRPC.bin` |
+| `make payload` | daemon payload ELF only | `output/orbisRPC-<version>.elf` |
+| `make bin` | payload ELF + `.bin` wrapper | `output/orbisRPC-<version>.elf` + `output/orbisRPC.bin` |
+| `make installer` | legacy Setup PKG (explicit opt-in, not shipped) | `output/orbisRPC-<version>.pkg` |
+| `make pkg` | legacy stage + package, no payload build | — |
+| `make elf` | legacy app compile + link, no packaging | — |
+| `make gfx` | legacy `installer/artwork/*.png` → `assets/images/*.bmp` | — |
 | `make clean` | remove build output, including `output/` | — |
 
-`payload` needs the ps4 SDK; `installer` and everything else need
-`OO_PS4_TOOLCHAIN`. `all` needs both, so it is the one target that requires
-the full environment.
-
-The payload name inside the package is derived from `#define PAYLOAD_NAME` in
-`installer/paths.h`, and the same string is what `pkg.gp4` lists — so the
-staged copy, the packaged file, and the console destination cannot drift apart.
-Staging fails loudly if any other `.elf` is sitting in `installer/assets/`,
-because `pkg.gp4` is checked in and a stale entry there would ship on every
-future build.
-
-App internals: [INSTALLER.md](INSTALLER.md).
+`make`/`make payload`/`make bin` need only the ps4 SDK plus host
+`clang`/`ld.lld` (the `.bin` wrapper is assembled by
+`scripts/build_bin.py` from `scripts/orbisrpc_bin_stub.S`). The legacy
+installer targets need `OO_PS4_TOOLCHAIN`. The Setup PKG was dropped from
+releases: releases ship `orbisRPC.bin` (GoldHEN 14+) and `orbisRPC.elf`
+(older GoldHEN/elfldr), and `installer/` is kept only so existing work is not
+deleted blindly. See [INSTALLER.md](INSTALLER.md).
 
 ## Scripts (`scripts/`)
 
 | Script | What |
 |---|---|
 | `build_sdk_from_source.sh` | Clones `ps4-payload-dev/sdk`, pins the ref, refuses unless `crt/patch.c` has the firmware cases, `make DESTDIR=… clean install`. Run once. |
-| `build_sdk.sh` | Compiles the daemon (`orbisrpc/*.c` + vendored sqlite + mbedTLS) and links `build-sdk/orbisrpc_sdk.elf` with daemon-world libs only. Needs `PS4_PAYLOAD_SDK` (and `PS4_SDK_SRC` for the firmware gate). Called by `make payload`. |
+| `build_sdk.sh` | Compiles the daemon (`orbisrpc/*.c` + vendored mbedTLS) and links `build-sdk/orbisrpc_sdk.elf` with daemon-world libs only. Needs `PS4_PAYLOAD_SDK` (and `PS4_SDK_SRC` for the firmware gate). Called by `make payload`. |
+| `build_bin.py` + `orbisrpc_bin_stub.S` | Assembles the 512-byte position-independent ELF loader and wraps `build-sdk/orbisrpc_sdk.elf` into `output/orbisRPC.bin` for GoldHEN 14+. Called by `make bin` / `make`. |
 | `build_pkg.sh` | Wrapper that exports `OO_PS4_TOOLCHAIN` and runs `make`. |
 | `gfx2bmp.py` | Artwork PNG → BMP, used by `make gfx`. |
 | `gen_icon_header.py` | Regenerates `orbisrpc/icon_embedded.h` from the notification icon. |
@@ -76,15 +74,11 @@ design. Daemon-world set only: `libkernel_web.sprx`,
 
 ## Host tests (`tests/`)
 
-- `make -C tests test` — unit tests (json, sfo, tmdb, updater, art,
-  health, cfg, appdb, discord builder, …).
+- `make -C tests test` — unit tests (json, tmdb, updater, art,
+  health, cfg, discord builder, …).
 - `make -C tests asan` — same suite under ASan/UBSan.
 - `python3 tests/e2e_consumer.py` — source-contract checks (no dead
   secrets in shipped files, session/health/clock/art wiring, detection
   shape). Needs no console; the payload-linkage check skips outside the
   SDK job.
 
-SQLite note: tests link the vendored amalgamation
-(`third_party/sqlite/sqlite-amalgamation-3510100`), not system sqlite,
-and install a test-only VFS shim — the stock `xFullPathname` path fails
-silent-CANTOPEN on some CI runners.

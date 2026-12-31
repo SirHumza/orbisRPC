@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>orbisRPC 1.1 — PS4 Rich Presence for Discord</title>
-  <meta name="description" content="Show the PS4 game you're playing on your Discord profile. orbisRPC runs on a jailbroken PS4 with GoldHEN, no PC required. Version 1.1 fixes Discord connection issues.">
+  <title>orbisRPC 1.2-beta — PS4 Rich Presence for Discord</title>
+  <meta name="description" content="Show the PS4 game you're playing on your Discord profile. orbisRPC runs on a jailbroken PS4 with GoldHEN, no PC required. Version 1.2-beta matches your Discord browser identity, fixes 4004 rejections, and adds clock/DNS fallback.">
   <meta name="theme-color" content="#090b12">
   <link rel="canonical" href="https://sirhumza.github.io/orbisRPC/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="orbisRPC 1.1 — PS4 Rich Presence for Discord">
+  <meta property="og:title" content="orbisRPC 1.2-beta — PS4 Rich Presence for Discord">
   <meta property="og:description" content="Your PS4 game, cover art and play timer on Discord. Runs on-console with GoldHEN.">
   <meta property="og:url" content="https://sirhumza.github.io/orbisRPC/">
   <meta property="og:image" content="https://raw.githubusercontent.com/SirHumza/orbisRPC/main/config/images/icons/logo.png">
@@ -96,7 +96,7 @@
   <header class="wrap nav">
     <a class="brand" href="#top" aria-label="orbisRPC home">
       <img src="https://raw.githubusercontent.com/SirHumza/orbisRPC/main/config/images/icons/logo.png" alt="" width="36" height="36">
-      <span>orbisRPC</span><small>1.1</small>
+      <span>orbisRPC</span><small>1.2-beta</small>
     </a>
     <nav class="navlinks" aria-label="Main navigation">
       <a href="#demo">Demo</a><a href="#features">Features</a><a href="#install">Install</a>
@@ -108,11 +108,11 @@
     <section class="hero">
       <div class="wrap hero-grid">
         <div>
-          <span class="release"><i></i> Version 1.1 is out</span>
+          <span class="release"><i></i> Version 1.2-beta is out</span>
           <h1>Let Discord know what you're <span>playing.</span></h1>
           <p class="lede">orbisRPC puts your PS4 game, cover art and play timer on your Discord profile. It runs on a jailbroken PS4 with GoldHEN, so there’s no PC to leave on.</p>
           <div class="actions">
-            <a class="button primary" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.1">Download 1.1 <span aria-hidden="true">↗</span></a>
+            <a class="button primary" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Download 1.2-beta <span aria-hidden="true">↗</span></a>
             <a class="button quiet" href="https://github.com/SirHumza/orbisRPC">Browse source</a>
           </div>
           <p class="fine">PS4 · GoldHEN · firmware support 5.05–14.04</p>
@@ -145,30 +145,31 @@
         <div class="cards">
           <article class="card"><span class="number">01 / ACTIVITY</span><h3>Show the game</h3><p>See the foreground title and elapsed play time on your Discord profile.</p></article>
           <article class="card"><span class="number">02 / ARTWORK</span><h3>Recognizable cover art</h3><p>Title metadata adds artwork for supported retail, homebrew and retro games.</p></article>
-          <article class="card"><span class="number">03 / RECOVERY</span><h3>Connection fixes in 1.1</h3><p>Version 1.1 fixes Discord gateway connection issues that made earlier builds unusable, including reconnect and heartbeat handling.</p></article>
+          <article class="card"><span class="number">03 / RECOVERY</span><h3>Connection and token fixes in 1.2-beta</h3><p>1.2-beta matches the Discord web identity used to mint your token (configurable browser/OS), fixes 4004 rejections, adds clock/DNS fallback and ships a GoldHEN 14+ .bin.</p></article>
         </div>
       </div>
     </section>
 
     <section>
       <div class="wrap release-panel">
-        <div><span class="version">RELEASE NOTES · 1.1</span><h2>Discord connection fixes</h2><p>1.1 improves gateway reconnects and heartbeats, tightens WebSocket and credential validation, and makes config reload and installer flows more reliable.</p></div>
-        <a class="button primary" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.1">Get orbisRPC 1.1</a>
+        <div><span class="version">RELEASE NOTES · 1.2-beta</span><h2>Token, loader and reliability fixes</h2><p>1.2-beta matches the Discord browser identity that minted your token (fixes most 4004 rejections), ships a .bin for GoldHEN 14+, adds TCP-Date/NTP clock fallback and DoH/DNS resilience, and improves title/cover detection and verified updates.</p></div>
+        <a class="button primary" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Get orbisRPC 1.2-beta</a>
       </div>
     </section>
 
     <section id="install">
       <div class="wrap">
-        <div class="section-head"><span class="kicker">Installation</span><h2>Pick the install that suits you.</h2><p>Both options are in the 1.1 release. The standalone payload is the simplest route.</p></div>
+        <div class="section-head"><span class="kicker">Installation</span><h2>Pick the file that matches your loader.</h2><p>Both files are in the 1.2-beta release. Copy the payload to <code>/data/payloads/</code>; the old Setup PKG is no longer shipped.</p></div>
         <div class="install">
-          <article class="install-card recommended"><span class="tag">Recommended</span><h3>Standalone ELF</h3><p>Download <code>orbisRPC.elf</code> and load it with your GoldHEN payload loader. Keep your existing config when updating.</p><a class="textlink" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.1">Download the ELF ↗</a></article>
-          <article class="install-card"><span class="tag">Optional</span><h3>Setup PKG</h3><p>Prefer an on-console setup app? The release also includes a PKG with install, update and settings options.</p><a class="textlink" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.1">Download the Setup PKG ↗</a></article>
+          <article class="install-card recommended"><span class="tag">GoldHEN 14+</span><h3>orbisRPC.bin</h3><p>Download <code>orbisRPC.bin</code> to <code>/data/payloads/orbisRPC.bin</code> and launch it with the GoldHEN payload loader. The plain ELF can exit silently on newer GoldHEN builds.</p><a class="textlink" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Download the .bin ↗</a></article>
+          <article class="install-card"><span class="tag">Older GoldHEN / elfldr</span><h3>orbisRPC.elf</h3><p>Download <code>orbisRPC.elf</code> to <code>/data/payloads/orbisRPC.elf</code> and load it with your payload loader or elfldr. Keep only one launch method.</p><a class="textlink" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Download the ELF ↗</a></article>
         </div>
+        <p class="fine">For token setup, use the <a href="https://github.com/SirHumza/orbisRPC/blob/main/docs/TOKEN_SETUP.md">browser console helper</a> in the browser you use for Discord and paste the copied block into config, especially on Windows or non-Chrome browsers.</p>
         <div class="security"><strong>Account note.</strong> orbisRPC uses a Discord user session token to set Rich Presence. Discord prohibits automating normal user accounts this way. Read the <a href="https://github.com/SirHumza/orbisRPC/blob/main/SECURITY.md">security notes</a> before deciding whether to use it, and never share your token or config file.</div>
       </div>
     </section>
   </main>
 
-  <footer class="footer"><div class="wrap"><span>orbisRPC 1.1 · PS4 Rich Presence for Discord</span><nav aria-label="Footer navigation"><a href="guide.html">Setup guide</a><a href="https://github.com/SirHumza/orbisRPC">GitHub</a><a href="https://discord.gg/BWEyfcT7ZQ">Discord</a><a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.1">Release notes</a></nav></div></footer>
+  <footer class="footer"><div class="wrap"><span>orbisRPC 1.2-beta · PS4 Rich Presence for Discord</span><nav aria-label="Footer navigation"><a href="guide.html">Setup guide</a><a href="https://github.com/SirHumza/orbisRPC">GitHub</a><a href="https://discord.gg/BWEyfcT7ZQ">Discord</a><a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Release notes</a></nav></div></footer>
 </body>
 </html>

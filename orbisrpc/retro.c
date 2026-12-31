@@ -5,6 +5,7 @@
 #include <errno.h>
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include "tls.h"
+#include "netresolve.h"
 #include <sys/socket.h>
 #include <netdb.h>
 #include <sys/time.h>
@@ -108,10 +109,27 @@ int retro_extract(const char *p, size_t len, const char *pat,
         if(!memcmp(q, pat, strlen(pat))){ hit = q; break; }
     if(!hit) return 0;
     const char *end = p + len;
-    const char *nm = strstr(hit, "\"name\"");
-    const char *cv = strstr(hit, "\"cover\"");
-    if(nm && nm < end) json_grab_value(nm, end, name, name_cap);
-    if(cv && cv < end) json_grab_value(cv, end, url, url_cap);
+    /* Bound the field search to THIS entry's closing brace: a window holds
+     * neighbouring entries, and an entry missing "cover" must not borrow the
+     * next entry's URL (or name). */
+    const char *obj_end = end;
+    int in_str = 0, esc = 0;
+    for(const char *q = hit; q < end; q++){
+        char ch = *q;
+        if(in_str){
+            if(esc) esc = 0;
+            else if(ch == '\\') esc = 1;
+            else if(ch == '"') in_str = 0;
+        } else if(ch == '"') in_str = 1;
+        else if(ch == '}'){ obj_end = q; break; }
+    }
+    const char *nm = NULL, *cv = NULL;
+    for(const char *q = hit; q < obj_end; q++){
+        if(!nm && q + 6 <= obj_end && !memcmp(q, "\"name\"", 6)) nm = q;
+        if(!cv && q + 7 <= obj_end && !memcmp(q, "\"cover\"", 7)) cv = q;
+    }
+    if(nm) json_grab_value(nm, obj_end, name, name_cap);
+    if(cv) json_grab_value(cv, obj_end, url, url_cap);
     return name[0] ? 1 : 0;
 }
 
@@ -125,25 +143,10 @@ int retro_extract(const char *p, size_t len, const char *pat,
 static int retro_fetch_scan(const char *path, const char *pat,
                             char *name, size_t name_cap,
                             char *url, size_t url_cap){
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(RETRO_HOST, "443", &hints, &res) != 0 || !res){
-        if(res) freeaddrinfo(res);
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(RETRO_HOST, 443, 5, RETRO_DEADLINE_S,
+                              0, &t, NULL) != 0)
         return -1;
-    }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if(fd < 0){ freeaddrinfo(res); return -1; }
-    struct timeval tv = { .tv_sec = RETRO_DEADLINE_S, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if(connect(fd, res->ai_addr, res->ai_addrlen) != 0){
-        freeaddrinfo(res); close(fd); return -1;
-    }
-    freeaddrinfo(res);
-
-    tls_ctx_t *t = tls_start(fd, RETRO_HOST);
-    if(!t){ close(fd); return -1; }
 
     char req[512];
     int rl = snprintf(req, sizeof req,
@@ -151,7 +154,7 @@ static int retro_fetch_scan(const char *path, const char *pat,
         "Accept: application/json\r\nConnection: close\r\n\r\n",
         path, RETRO_HOST);
     if(rl <= 0 || rl >= (int)sizeof req || tls_write(t, req, (size_t)rl) < 0){
-        tls_free(t); close(fd); return -1;
+        tls_free(t); return -1;
     }
 
     static char win[RETRO_HDR_MAX + RETRO_CHUNK + RETRO_TAIL];
@@ -168,7 +171,7 @@ static int retro_fetch_scan(const char *path, const char *pat,
         if(e){
             size_t body = (size_t)(e - win) + 4;
             if(strncmp(win, "HTTP/1.1 200", 12) != 0 &&
-               strncmp(win, "HTTP/2 200", 11) != 0){
+               strncmp(win, "HTTP/2 200", 10) != 0){
                 log_msg("retro: %s -> HTTP %d", path,
                         atoi(win + 9) ? atoi(win + 9) : 0);
                 rc = -1;
@@ -199,7 +202,6 @@ static int retro_fetch_scan(const char *path, const char *pat,
 
 done:
     tls_free(t);
-    close(fd);
     return rc;
 }
 #else /* host test build: no sockets, so the lookup always misses. The pure

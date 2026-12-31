@@ -3,6 +3,7 @@
 #include "jsonlite.h"
 #include "log.h"
 #include "clock.h"
+#include "fsutil.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -11,7 +12,6 @@
 
 static gamecache_entry_t s_ent[GAMECACHE_MAX_ENTRIES];
 static int s_n = -1;          /* -1 = not loaded yet */
-static int s_loaded_from_file = 0;
 
 int gamecache_id_valid(const char *id){
     if(!id) return 0;
@@ -68,7 +68,9 @@ int gamecache_parse(const char *json, size_t len, gamecache_entry_t *out,
         /* at is optional: a missing timestamp is treated as stale so a
          * hand-written row is re-resolved rather than trusted blindly. */
         int64_t when = (at && at->type == JL_NUMBER) ? (int64_t)at->num : 0;
-        if(now - when > GAMECACHE_TTL_SECS) continue;
+        /* Reject both stale rows and timestamps from the future (a clock
+         * that was wrong at write time must not pin an entry forever). */
+        if(when > now + 300 || now - when > GAMECACHE_TTL_SECS) continue;
 
         memcpy(out[n].id, id->str, strlen(id->str) + 1);
         copy_field(out[n].name, sizeof out[n].name, nm->str);
@@ -83,8 +85,10 @@ int gamecache_parse(const char *json, size_t len, gamecache_entry_t *out,
 
 char *gamecache_serialize(const gamecache_entry_t *e, int n){
     if(!e || n <= 0) return NULL;
-    size_t cap = (size_t)n * (GAMECACHE_ID_LEN + GAMECACHE_NAME_LEN +
-                              GAMECACHE_ART_LEN + 64) + 64;
+    /* Each field can double under JSON escaping; budget for the worst case
+     * so a long escaped cover URL can never overflow the output buffer. */
+    size_t cap = (size_t)n * (2u * (GAMECACHE_ID_LEN + GAMECACHE_NAME_LEN +
+                              GAMECACHE_ART_LEN) + 64) + 64;
     char *out = (char *)malloc(cap);
     if(!out) return NULL;
     size_t o = 0;
@@ -143,7 +147,7 @@ void gamecache_load(void){
             buf[sz] = 0;
             int n = gamecache_parse(buf, (size_t)sz, s_ent, GAMECACHE_MAX_ENTRIES,
                                     (int64_t)time(NULL));
-            if(n >= 0){ s_n = n; s_loaded_from_file = 1; }
+            if(n >= 0) s_n = n;
             else log_msg("games_cache: unreadable, starting empty");
         }
         free(buf);
@@ -183,8 +187,8 @@ void gamecache_save(void){
     size_t n = strlen(json);
     if(fwrite(json, 1, n, f) != n) ok = 0;
     if(ok && fflush(f) != 0) ok = 0;
-    if(ok){ int fd = fileno(f); if(fd >= 0 && fsync(fd) != 0) ok = 0; }
     if(fclose(f) != 0) ok = 0;
+    if(ok && orbis_fsync_path(tmp) != 0) ok = 0;
     free(json);
     /* Atomic: a half-written cache is worse than a missing one. */
     if(ok) rename(tmp, GAMECACHE_PATH);
@@ -226,5 +230,4 @@ int gamecache_put(const char *id, const char *name, const char *art,
 void gamecache_reset(void){
     memset(s_ent, 0, sizeof s_ent);
     s_n = 0;
-    s_loaded_from_file = 0;
 }

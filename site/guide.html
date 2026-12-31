@@ -120,25 +120,25 @@
   <p class="lead">orbisRPC puts the game you're playing, its cover art and an elapsed play timer on your Discord profile, posted straight from a jailbroken PS4. There is no PC, script or cable in the loop.</p>
 
   <div class="cta">
-    <a class="btn p" href="https://github.com/SirHumza/orbisRPC/releases/latest">Download orbisRPC</a>
+    <a class="btn p" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Download orbisRPC 1.2-beta</a>
     <a class="btn g" href="https://github.com/SirHumza/orbisRPC">View on GitHub</a>
   </div>
 
   <h2>What you need</h2>
   <ul>
     <li>A <b>jailbroken PS4</b> on firmware 5.05-14.04 with <b>GoldHEN</b> running</li>
-    <li>A payload loader (elfldr on port 9021, or GoldHEN BinLoader on 9090) — or just the setup PKG</li>
+    <li><code>orbisRPC.bin</code> for GoldHEN 14+, or <code>orbisRPC.elf</code> for older GoldHEN / elfldr</li>
     <li>A <b>Discord account</b> and your user session token</li>
     <li>Internet on the PS4 that can reach Discord</li>
   </ul>
 
   <h2>Install in five minutes</h2>
   <ol>
-    <li><b>Install the PKG.</b> Put <em>orbisRPC Setup</em> on the PS4 and open it from the home screen.</li>
-    <li><b>Choose INSTALL / UPDATE.</b> It copies the payload into <code>/data/payloads/</code> and writes your config.</li>
-    <li><b>Enter your Discord token</b> when asked. (This is the #1 setup issue — the token guide walks through it.)</li>
-    <li><b>Enable auto-run.</b> Let it add orbisRPC to the GoldHEN auto-run queue so it starts on every boot.</li>
-    <li><b>Restart and play.</b> Launch a game and watch your Discord profile update with the game, cover art and timer.</li>
+    <li><b>Copy the payload.</b> Put <code>orbisRPC.bin</code> (GoldHEN 14+) or <code>orbisRPC.elf</code> (older loaders) into <code>/data/payloads/</code> on the PS4 over FTP. Create the folder if it does not exist.</li>
+    <li><b>Copy your Discord token.</b> Open <a href="https://github.com/SirHumza/orbisRPC/blob/main/docs/TOKEN_SETUP.md">token setup</a>, run the browser helper in the same browser you use for Discord, then paste the copied block into <code>/data/orbisRPC/config.json</code>.</li>
+    <li><b>Launch orbisRPC</b> with your GoldHEN payload loader or elfldr. Keep only one launch method (manual launch or one auto-run entry, not both). Do not use Payload Guest.</li>
+    <li><b>Check the log.</b> <code>/data/orbisRPC/log.txt</code> should show <code>gateway ready</code> with no <code>4004</code> lines.</li>
+    <li><b>Play a game</b> and watch your Discord profile update with the game, cover art and timer.</li>
   </ol>
 
   <h2>What Discord will show</h2>
@@ -164,7 +164,7 @@
   </div>
 
   <div class="cta" style="margin-top:34px">
-    <a class="btn p" href="https://github.com/SirHumza/orbisRPC/releases/latest">Download orbisRPC 1.1</a>
+    <a class="btn p" href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Download orbisRPC 1.2-beta</a>
     <a class="btn g" href="https://discord.gg/BWEyfcT7ZQ">Join the Discord</a>
   </div>
 </main>

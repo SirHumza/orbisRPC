@@ -117,10 +117,11 @@ Base commit: `e5dd5b8` on branch `1.1`.
   staged daemon, so payload-only updates trigger packaging.
 - No console test was run. Build success does not prove the PKG launches or that
   Discord accepts the account token on PS4.
-- The gateway comparison is source-level only. Issue #56's claim that
-  IDENTIFY capabilities are missing is stale for this branch's current payload
-  shape; the issue does not establish a production fix for Discord account
-  challenges. No impersonation fields were copied from another client.
+- The gateway comparison is source-level plus offline tests. Issue #56 led to
+  `docs/research/discord-gateway-spec.md`: IDENTIFY now mirrors the official
+  desktop client (v9, capabilities 1734653, Appendix E properties,
+  installation id) and consumes READY `auth_token` / `qos_token` instead of
+  discarding them. Live token survival on console is still unproven.
 
 ### Remaining release gates
 

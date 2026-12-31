@@ -15,8 +15,9 @@ This folder is the deep end: design, building, and hardware research.
 - [DAEMON.md](DAEMON.md) — loop, states, detection, names, art, sessions.
 - [BUILDING.md](BUILDING.md) — toolchain, SDK-from-git rule, scripts, CI
   jobs, host tests.
-- [INSTALLER.md](INSTALLER.md) — Setup PKG design (ships with the official
-  release, not with test builds).
+- [INSTALLER.md](INSTALLER.md) — legacy Setup PKG design (kept buildable,
+  **not shipped**; installs use `orbisRPC.bin` on GoldHEN 14+ or the standalone
+  ELF on older loaders).
 - [injecting.md](injecting.md) — getting payloads onto the console,
   loaders, the one-shot rule.
 - [PRODUCTION.md](PRODUCTION.md) — production-readiness report: what was

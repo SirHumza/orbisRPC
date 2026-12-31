@@ -41,10 +41,12 @@ int bigapp_titleid_valid(const char *s);
 
 /* 1 when the id is homebrew as opposed to retail or retro.
  *
- * "Homebrew" here means the pkg-zone namespace: not a retail CUSA id, not a
- * system NPXS id, and not one of the retro prefixes. Retro is excluded on
- * purpose -- those are public classics, and show_homebrew is not meant to
- * silence them.
+ * "Homebrew" here means the pkg-zone namespace: a valid 9-char TITLEID that
+ * is not a retail CUSA id, not a system NPXS id, not one of the retro
+ * prefixes, and not a self-hosted retro-platform prefix (HARC/ELUA/ELUS/
+ * ELPM). Retro is excluded on purpose -- those are public classics, and
+ * show_homebrew is not meant to silence them. pkgzone_wants() calls this
+ * same predicate so the gate and the scrape decision cannot drift.
  *
  * App containers (ITEM00001 and friends) land here too. That is intended: they
  * are not retail games either, and the flag governs what you advertise rather

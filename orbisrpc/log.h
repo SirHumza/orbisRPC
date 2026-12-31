@@ -11,4 +11,7 @@ void log_set_debug(int on);
 int log_is_debug(void);
 void log_dbg(const char *fmt, ...);
 void log_close(void);
+/* After a fault longjmp: release a possibly-held log lock and reopen the
+ * stream so the supervisor can log without deadlocking. */
+void log_recover_after_fault(void);
 #endif

@@ -51,10 +51,8 @@ static int s_throttle_n = 0;
 /* Drop the icon once. A failure is fine: the notification still posts, just
  * with the system icon, which is better than posting nothing. */
 static int ensure_icon(void){
-    static int tried = 0;
     static int have = 0;
-    if(tried) return have;
-    tried = 1;
+    if(have) return 1;
 
     struct stat st;
     if(stat(NOTIFY_ICON_DIR, &st) != 0){

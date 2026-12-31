@@ -41,15 +41,31 @@ static jl_val_t *parse_string(jl_parse_t *p) {
             switch(e){ case '"':c='"';break; case '\\':c='\\';break; case '/':c='/';break;
                 case 'b':c='\b';break; case 'f':c='\f';break; case 'n':c='\n';break;
                 case 'r':c='\r';break; case 't':c='\t';break;
-                case 'u':{ /* decode \uXXXX to utf8 */ if (p->cur+4>p->end){p->err=1;break;}
+                case 'u':{ /* decode \uXXXX to utf8 (surrogate pairs combined) */
+                    if (p->cur+4>p->end){p->err=1;break;}
                     unsigned cp=0; for(int i=0;i<4;i++){char h=*p->cur++;
                         cp<<=4; if(h>='0'&&h<='9')cp|=(h-'0'); else if(h>='a'&&h<='f')cp|=(h-'a'+10);
                         else if(h>='A'&&h<='F')cp|=(h-'A'+10); else {p->err=1;break;}}
                     if(p->err)break;
+                    /* A high surrogate followed by \uXXXX low surrogate is one
+                     * astral code point; emit a single 4-byte UTF-8 sequence
+                     * instead of two invalid 3-byte surrogates. */
+                    if(cp>=0xD800 && cp<=0xDBFF && p->cur+6<=p->end &&
+                       p->cur[0]=='\\' && p->cur[1]=='u'){
+                        unsigned lo=0; int ok=1;
+                        for(int i=0;i<4;i++){char h=p->cur[2+i];
+                            lo<<=4; if(h>='0'&&h<='9')lo|=(h-'0'); else if(h>='a'&&h<='f')lo|=(h-'a'+10);
+                            else if(h>='A'&&h<='F')lo|=(h-'A'+10); else {ok=0;break;}}
+                        if(ok && lo>=0xDC00 && lo<=0xDFFF){
+                            cp=0x10000+((cp-0xD800)<<10)+(lo-0xDC00);
+                            p->cur+=6;
+                        }
+                    }
                     char outb[5]; int on=0;
                     if(cp<0x80)outb[on++]=cp;
                     else if(cp<0x800){outb[on++]=(char)(0xC0|(cp>>6));outb[on++]=(char)(0x80|(cp&0x3F));}
-                    else {outb[on++]=(char)(0xE0|(cp>>12));outb[on++]=(char)(0x80|((cp>>6)&0x3F));outb[on++]=(char)(0x80|(cp&0x3F));}
+                    else if(cp<0x10000){outb[on++]=(char)(0xE0|(cp>>12));outb[on++]=(char)(0x80|((cp>>6)&0x3F));outb[on++]=(char)(0x80|(cp&0x3F));}
+                    else {outb[on++]=(char)(0xF0|(cp>>18));outb[on++]=(char)(0x80|((cp>>12)&0x3F));outb[on++]=(char)(0x80|((cp>>6)&0x3F));outb[on++]=(char)(0x80|(cp&0x3F));}
                     if(len+(size_t)on+1>cap){
                         size_t ncap=(len+(size_t)on+1)*2;
                         char *nb=(char*)realloc(buf,ncap);
@@ -144,7 +160,7 @@ static jl_val_t *parse_value_depth(jl_parse_t *p, int depth) {
         if(ni==0 || ni>=sizeof nb-1){ p->err=1; return NULL; }
         nb[ni]=0;
         char *ep; double dd=strtod(nb,&ep);
-        if(ep==nb){ p->err=1; return NULL; }
+        if(ep==nb || ep!=nb+ni){ p->err=1; return NULL; }
         p->cur=q;
         jl_val_t *n=newval(JL_NUMBER); if(!n){p->err=1;return NULL;} n->num=dd; return n;
     }

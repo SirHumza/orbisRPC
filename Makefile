@@ -1,13 +1,15 @@
 # ---------------------------------------------------------------------------
-#  orbisRPC Setup -- PS4 homebrew
+#  orbisRPC -- PS4 homebrew
 #
-#    make                 build the installer
-#    make payloads        stage the payload ELFs from build-sdk/
+#    make                 build the daemon payload ELF and GoldHEN .bin
+#    make payload         build only output/orbisRPC-<version>.elf
+#    make bin             build the ELF plus output/orbisRPC.bin wrapper
+#    make installer       legacy Setup PKG (not shipped in releases)
 #    make clean           remove build artefacts
 #
 #  Sources:
-#    installer/   everything -- SDL2 menu, native dialogs, payload placement,
-#                plus the renderer, pad input, system queries and HTTP client
+#    orbisrpc/    the shipped payload daemon
+#    installer/   legacy SDL2 Setup app (kept buildable, not distributed)
 # ---------------------------------------------------------------------------
 
 # Which app to build. There is only one now; the second app this project once
@@ -102,7 +104,7 @@ INTDIR      := $(SOURCEDIR)/x64/Debug
 # out to scripts/build_sdk.sh and needs the PS4 SDK, not this one, so erroring
 # at parse time on an unset toolchain would take `make payload` down with it.
 # A default goal (bare `make`) counts as installer-side.
-INSTALLER_GOALS := all installer pkg elf gfx rebuild clean
+INSTALLER_GOALS := installer pkg elf gfx
 ifneq ($(filter $(INSTALLER_GOALS),$(if $(MAKECMDGOALS),$(MAKECMDGOALS),all)),)
 ifeq ($(strip $(TOOLCHAIN)),)
 $(error OO_PS4_TOOLCHAIN is not set. Add this to your ~/.bashrc:  \
@@ -214,7 +216,9 @@ PAYLOAD_SRC := build-sdk/orbisrpc_sdk.elf
 # paths.h copies to /data/payloads/. Spelling it out here rather than as a
 # literal in a recipe is what keeps those three from drifting.
 STAGED_PAYLOAD := $(SOURCEDIR)/assets/$(PAYLOAD_NAME)
-PAYLOAD_OUT := $(OUTDIR)/orbisRPC-$(VERSION).elf
+PAYLOAD_VERSION := $(shell grep '^\#define ORBISRPC_VERSION "' orbisrpc/version.h | cut -d '"' -f 2)
+PAYLOAD_OUT := $(OUTDIR)/orbisRPC-$(PAYLOAD_VERSION).elf
+BIN_OUT     := $(OUTDIR)/orbisRPC.bin
 PKG_OUT     := $(OUTDIR)/orbisRPC-$(VERSION).pkg
 # The check that actually matters is not "is the ELF on disk" but "does the
 # package contain it". A $(warning) about the former is easy to read as the
@@ -241,17 +245,15 @@ but the install step has nothing to send. Copy orbisRPC.elf \
 from build-sdk/, or run `make APP=installer payloads`.)
 endif
 
-.PHONY: all payload stage-payload payloads installer pkg clean rebuild elf gfx
+.PHONY: all payload bin stage-payload payloads installer pkg clean rebuild elf gfx
 
-# `all` runs payload then installer, and that order is the whole point: the
-# installer must package the payload that was just built, not whatever stale
-# ELF happens to be lying in installer/assets. Without .NOTPARALLEL a `make -j`
-# would let the two interleave and silently package the old one.
+# The shipped artifacts are the standalone payload and its GoldHEN 14+ `.bin`
+# wrapper. `make`/`make all` build both; the legacy Setup PKG is an explicit
+# opt-in target (`make installer`).
 .NOTPARALLEL:
 
-# Full chain: build the payload, stage it into the installer, package, and
-# leave both artifacts in $(OUTDIR).
-all: payload installer
+# Default/goal: build the daemon payload ELF and the `.bin` wrapper.
+all: payload bin
 
 # Build the daemon payload ELF only. Does not need the OpenOrbis toolchain --
 # only the PS4 SDK that scripts/build_sdk.sh wants (PS4_PAYLOAD_SDK, and
@@ -261,6 +263,12 @@ payload:
 	@mkdir -p $(OUTDIR)
 	cp -f $(PAYLOAD_SRC) $(PAYLOAD_OUT)
 	@echo "==> $(PAYLOAD_OUT)"
+
+# Wrap the payload ELF in the 512-byte loader that GoldHEN 14+ needs. Needs
+# only host clang + ld.lld (already required for the SDK build).
+bin: payload
+	python3 scripts/build_bin.py $(PAYLOAD_SRC) $(BIN_OUT)
+	@echo "==> $(BIN_OUT)"
 
 # Copy the built payload into the package's assets. Split out because `make
 # installer` needs it but must not rebuild the payload, and because the two

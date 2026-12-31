@@ -14,9 +14,13 @@
 #include <unistd.h>
 
 static supervise_hook_t s_hook = NULL;
+static int (*s_stop_check)(void) = NULL;
 static sigjmp_buf s_jmp;
+static struct sigaction s_old[4];
+static volatile int s_installed = 0;
 
 void supervise_set_crash_hook(supervise_hook_t hook){ s_hook = hook; }
+void supervise_set_stop_check(int (*check)(void)){ s_stop_check = check; }
 
 int supervise_fault_delay(int nfaults){
     if(nfaults < 0) nfaults = 0;
@@ -68,29 +72,45 @@ static void on_fault(int sig){
 
 int supervise_run(int (*body)(void)){
     static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE };
-    struct sigaction sa, old[4];
+    struct sigaction sa;
     unsigned i;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_fault;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;   /* no SA_RESTART: a fault must interrupt sleeps */
-    for(i = 0; i < 4; i++)
-        sigaction(sigs[i], &sa, &old[i]);
-    int nfaults = 0;
+    s_installed = 0;
+    volatile int nfaults = 0;
     int rc = 0;
     for(;;){
         if(sigsetjmp(s_jmp, 1) == 0){
+            /* Install handlers only after the jump target is armed: a fault
+             * during handler setup must never longjmp into an unset env. */
+            if(!s_installed){
+                for(i = 0; i < 4; i++)
+                    sigaction(sigs[i], &sa, &s_old[i]);
+                s_installed = 1;
+            }
             rc = body();
             break;
         }
+        /* A fault may have interrupted logging (held lock / half-written
+         * stream). Recover the logger before emitting anything from here. */
+        log_recover_after_fault();
         log_msg("supervisor: fault in daemon body; running crash hook");
         int retry = s_hook ? s_hook() : 1;
         if(!retry){ rc = 0; break; }
-        int d = supervise_fault_delay(nfaults++);
+        int d = supervise_fault_delay((int)nfaults);
+        nfaults++;
         log_msg("supervisor: retrying daemon in %ds (fault %d)", d, nfaults);
-        sleep((unsigned)d);   /* interrupted sleep just retries sooner */
+        int stopped = 0;
+        for(int waited = 0; waited < d; waited++){
+            if(s_stop_check && s_stop_check()){ stopped = 1; break; }
+            sleep(1);
+        }
+        if(stopped){ rc = 0; break; }
     }
-    for(i = 0; i < 4; i++)
-        sigaction(sigs[i], &old[i], NULL);
+    if(s_installed)
+        for(i = 0; i < 4; i++)
+            sigaction(sigs[i], &s_old[i], NULL);
     return rc;
 }

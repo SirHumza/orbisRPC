@@ -5,7 +5,7 @@
  * print something like "13.52" next to the presence.
  *
  * Unlike upstream's fw.c this does NOT carry a per-firmware kinfo_proc offset
- * table. That job belongs to procwalk.c, which needs no offsets at all. */
+ * table. That job is gone: lock liveness is heartbeat-based now. */
 #ifndef ORBISRPC_FW_H
 #define ORBISRPC_FW_H
 

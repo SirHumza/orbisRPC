@@ -66,11 +66,17 @@ jobs:
           echo "$NEEDED" | grep -q libSceSystemService.sprx || { echo "missing libSceSystemService (foreground detection)"; exit 1; }
           if echo "$NEEDED" | grep -q 'libkernel\.so'; then echo "FORBIDDEN: app-world libkernel.so"; exit 1; fi
           echo "linkage OK"
+      - name: build GoldHEN .bin wrapper
+        run: |
+          python3 scripts/build_bin.py build-sdk/orbisrpc_sdk.elf build-sdk/orbisRPC.bin
+          test -s build-sdk/orbisRPC.bin
       - name: upload test-build artifact
         uses: actions/upload-artifact@v7
         with:
           name: orbisrpc-test-build
-          path: build-sdk/orbisrpc_sdk.elf
+          path: |
+            build-sdk/orbisrpc_sdk.elf
+            build-sdk/orbisRPC.bin
           if-no-files-found: error
   notify:
     # Post-push Discord ping via webhook. The webhook URL lives in the

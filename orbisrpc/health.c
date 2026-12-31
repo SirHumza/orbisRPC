@@ -10,6 +10,7 @@
 #include "health.h"
 #include "updater.h"
 #include "log.h"
+#include "fsutil.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -65,9 +66,8 @@ static void write_count(int n){
     if(!f) return;
     fprintf(f, "%d\n", n);
     if(fflush(f) != 0){ fclose(f); remove(tmp); return; }
-    int fd = fileno(f);
-    if(fd >= 0) fsync(fd);
     fclose(f);
+    (void)orbis_fsync_path(tmp);
     if(rename(tmp, cp) != 0){ log_msg("health: counter rename failed"); remove(tmp); }
 }
 
@@ -86,9 +86,8 @@ static void write_dirty(void){
     }
     fprintf(f, "dirty\n");
     if(fflush(f) != 0){ fclose(f); remove(tmp); return; }
-    int fd = fileno(f);
-    if(fd >= 0) fsync(fd);
     fclose(f);
+    (void)orbis_fsync_path(tmp);
     if(rename(tmp, dp) != 0){ log_msg("health: dirty-marker rename failed"); remove(tmp); }
 }
 

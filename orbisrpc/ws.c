@@ -9,6 +9,7 @@
 #include "clock.h"
 #include "tls.h"
 #include "log.h"
+#include "netresolve.h"
 #ifdef ORBISRPC_SDK_PAYLOAD
 /* Payload-SDK build: plain BSD sockets, no Sony modules. getaddrinfo
  * replaces the kernel resolver; nothing needs initializing. */
@@ -41,7 +42,9 @@
 #endif
 
 static int s_net_ready = 0;
+#ifndef ORBISRPC_SDK_PAYLOAD
 static int s_net_mem = 0;
+#endif
 
 static int net_ensure(void){
     if(s_net_ready) return 0;
@@ -93,6 +96,13 @@ static void next_mask(unsigned char mk[4]){
 }
 
 int ws_connect(ws_t *w, const char *host, int port, const char *resource, const char *key){
+    return ws_connect_ex(w, host, port, resource, key, NULL, NULL, NULL, NULL);
+}
+
+int ws_connect_ex(ws_t *w, const char *host, int port, const char *resource,
+                  const char *key, const char *user_agent,
+                  const char *sec_ch_ua, const char *accept_language,
+                  const char *sec_ch_platform){
     memset(w,0,sizeof(*w));
     w->fd = -1;
     w->sock = -1;
@@ -101,52 +111,18 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     if(!w->rbuf){ log_msg("ws: rbuf alloc fail"); return -1; }
     if(net_ensure()<0) goto fail;
 #ifdef ORBISRPC_SDK_PAYLOAD
-    /* Resolve via libc (works wherever BSD sockets do). */
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
     {
-        char portbuf[16];
-        snprintf(portbuf, sizeof portbuf, "%d", port);
-        if(getaddrinfo(host, portbuf, &hints, &res) != 0 || !res){
-            log_msg("resolve fail: %s", host);
+        int fd = -1;
+        tls_ctx_t *tls = NULL;
+        if(netresolve_tls_connect(host, port, 5, 15, 1, &tls, &fd) != 0){
+            log_msg("ws connect fail -9");
             goto fail;
         }
+        w->fd = fd;
+        w->sock = fd;
+        w->tls = tls;
+        w->nb = 1;
     }
-    {
-        struct sockaddr_in *a = (struct sockaddr_in *)res->ai_addr;
-        unsigned char *q = (unsigned char *)&a->sin_addr.s_addr;
-        log_msg("dial %s -> %u.%u.%u.%u:%d", host, q[0], q[1], q[2], q[3], port);
-    }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(fd < 0){ log_msg("socket fail"); freeaddrinfo(res); goto fail; }
-    w->fd = fd; w->sock = fd;
-    {
-        struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    }
-    if(connect(fd, res->ai_addr, res->ai_addrlen) < 0){
-        log_msg("connect fail (syscall) to %s:%d", host, port);
-        freeaddrinfo(res);
-        goto fail;
-    }
-    freeaddrinfo(res);
-    {
-        /* Both timeouts stay armed for the socket's whole life (plus
-         * NBIO below): a stuck peer can never wedge the daemon silently —
-         * the failure observed on hardware was a frozen process with zero
-         * output and no timeout to break it. */
-        struct timeval tv0 = { .tv_sec = 15, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv0, sizeof tv0);
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof tv0);
-    }
-    {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    w->nb = 1;
-    log_msg("tcp established");
 #else
     /* memid = our net pool: passing 0 here fails with EBADF (0x80410109).
      * If pool creation failed, skip DNS and only allow IP literals. */
@@ -211,20 +187,56 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     log_msg("tcp established");
 #endif
     /* TLS handshake over the established connection (mbedTLS, no external
-     * module needed). Socket is NBIO; tls_start pumps it with a deadline. */
+     * module needed). Socket is NBIO; tls_start pumps it with a deadline.
+     * SDK builds already completed TCP+TLS via netresolve_tls_connect. */
+#ifndef ORBISRPC_SDK_PAYLOAD
     w->tls = tls_start(fd, host);
     if(!w->tls){ goto fail; }
-    /* HTTP Upgrade handshake. Desktop-client UA, NO Origin header (native
-     * clients don't send Origin to the gateway). Host has no :port —
-     * browsers never send the default-port suffix and the front side
-     * ignores requests it can't route. */
-    char req[640]; int n=snprintf(req,sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) discord/1.0.9175 Chrome/122.0.6261.112 Electron/30.0.8 "
-        "Safari/537.36\r\n"
-        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        resource?resource:"/", host, key);
+#endif
+    /* HTTP Upgrade handshake. Discord ties the token to its browser
+     * identity; the WebSocket upgrade must present the same UA, client
+     * hints, locale and fetch metadata as IDENTIFY/REST. Do NOT advertise
+     * permessage-deflate: the frame parser reads raw text frames, and a
+     * negotiated extension would make the gateway compress them. */
+    const char *ua = (user_agent && user_agent[0]) ? user_agent :
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
+    const char *lang = (accept_language && accept_language[0])
+        ? accept_language : "en-GB,en;q=0.9";
+    const char *platform = (sec_ch_platform && sec_ch_platform[0])
+        ? sec_ch_platform : "macOS";
+    char ch_hdr[512] = "";
+    if(sec_ch_ua && sec_ch_ua[0]){
+        int cn = snprintf(ch_hdr, sizeof ch_hdr,
+            "Sec-Ch-Ua: %s\r\nSec-Ch-Ua-Mobile: ?0\r\n"
+            "Sec-Ch-Ua-Platform: \"%s\"\r\n",
+            sec_ch_ua, platform);
+        if(cn < 0 || (size_t)cn >= sizeof ch_hdr){
+            log_msg("ws: identity client hints too long");
+            goto fail;
+        }
+    }
+    char lang_hdr[192] = "";
+    {
+        int ln = snprintf(lang_hdr, sizeof lang_hdr,
+                          "Accept-Language: %s\r\n", lang);
+        if(ln < 0 || (size_t)ln >= sizeof lang_hdr){
+            log_msg("ws: identity language too long");
+            goto fail;
+        }
+    }
+    char req[1792]; int n=snprintf(req,sizeof req,
+        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\n"
+        "Pragma: no-cache\r\nCache-Control: no-cache\r\n"
+        "User-Agent: %s\r\n"
+        "%s"
+        "Upgrade: websocket\r\nOrigin: https://discord.com\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "%s"
+        "Sec-Fetch-Dest: websocket\r\nSec-Fetch-Mode: websocket\r\n"
+        "Sec-Fetch-Site: same-origin\r\n"
+        "Sec-WebSocket-Key: %s\r\n\r\n",
+        resource?resource:"/", host, ua, ch_hdr, lang_hdr, key);
     if(n < 0 || (size_t)n >= sizeof req){
         log_msg("ws: handshake request too long");
         goto fail;
@@ -268,16 +280,24 @@ int ws_connect(ws_t *w, const char *host, int port, const char *resource, const 
     log_msg("ws: connected (handshake ok)");
     return 0;
 fail:
-    tls_free((tls_ctx_t*)w->tls); w->tls=NULL;
 #ifdef ORBISRPC_SDK_PAYLOAD
-    if(w->fd >= 0) close(w->fd);
-#else
-    if(w->fd >= 0)  sceNetSocketClose(w->fd);
+    /* Handshake failed above the TCP/TLS candidate loop: rotate away from
+     * the edge that accepted TLS but not the WebSocket upgrade. */
+    netresolve_invalidate(host);
 #endif
+    if(w->tls){
+        tls_free((tls_ctx_t*)w->tls); w->tls=NULL; /* closes w->fd */
+    } else {
+#ifdef ORBISRPC_SDK_PAYLOAD
+        if(w->fd >= 0) close(w->fd);
+#else
+        if(w->fd >= 0)  sceNetSocketClose(w->fd);
+#endif
+    }
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
     memset(w->rotated_token, 0, sizeof w->rotated_token);
-    memset(w->qos_token, 0, sizeof w->qos_token);
+    memset(w->rotated_qos, 0, sizeof w->rotated_qos);
     memset(&w->env, 0, sizeof w->env);
     ws_frag_reset(&w->fragments);
     w->connected=0; w->tls=NULL; w->fd=-1; w->sock=-1;
@@ -286,7 +306,7 @@ fail:
 
 int ws_send_text(ws_t *w, const char *msg, size_t len){
     if(!w || !w->connected || (!msg && len)) return -1;
-    if(len > 16384){ log_msg("ws frame too big (%zu); refusing", len); return -1; }
+    if(len > 32768){ log_msg("ws frame too big (%zu); refusing", len); return -1; }
     unsigned char mk[4]; next_mask(mk);
     unsigned char hdr[14]; size_t f=0;
     hdr[f++]=0x81; /* FIN | text */
@@ -342,9 +362,9 @@ static int peek_frame(ws_t *w, size_t *hdr_out, uint64_t *plen_out){
     return 1;
 }
 
-/* ws_skip_plan() lives in ws_skip.c and the envelope scraper in ws_env.c, so
- * the host tests can compile both without the socket/TLS half of this file. */
-#include "ws_skip.c"
+/* Envelope scraper, fragment buffer and frame header helper live beside
+ * ws.c and are included here; ws_safety compiles this translation unit
+ * whole on the host. */
 #include "ws_env.c"
 #include "ws_frag.c"
 #include "ws_frame.c"
@@ -357,8 +377,9 @@ static void ws_capture_token(ws_t *w){
     if(!ws_env_is_ready(&w->env)){
         if(w->env.have_op && w->env.have_t){
             memset(w->env.auth_token, 0, sizeof w->env.auth_token);
+            w->env.have_auth_token = 0;
             memset(w->env.qos_token, 0, sizeof w->env.qos_token);
-            w->env.have_auth_token = w->env.have_qos_token = 0;
+            w->env.have_qos_token = 0;
         }
         return;
     }
@@ -368,12 +389,58 @@ static void ws_capture_token(ws_t *w){
         memset(w->env.auth_token, 0, sizeof w->env.auth_token);
         w->env.have_auth_token = 0;
     }
-    if(!w->qos_token[0])
-        ws_env_take_qos_token(&w->env, w->qos_token, sizeof w->qos_token);
+    if(!w->rotated_qos[0])
+        ws_env_take_qos_token(&w->env, w->rotated_qos, sizeof w->rotated_qos);
     else {
         memset(w->env.qos_token, 0, sizeof w->env.qos_token);
         w->env.have_qos_token = 0;
     }
+}
+
+/* Called when the frame currently being drained has had all of its payload
+ * consumed (skip_left == 0). A non-final fragment leaves the message in
+ * streaming state and returns 0 so the caller keeps looping for the next
+ * continuation frame; a final frame (or single oversized frame) reports the
+ * message or the "skipped" result via *out_len and returns 1. */
+static int ws_drain_complete(ws_t *w, char *buf, size_t cap,
+                             int *opcode_out, int *fin_out, int *out_len){
+    *out_len = 0;
+    if(w->frag_stream && !w->skip_fin){
+        /* Envelope may become complete mid-message; report it early (same
+         * contract as a single oversized frame) and keep draining. */
+        if(w->env_active && !w->env_reported && ws_env_complete(&w->env)){
+            size_t n = ws_env_render(&w->env, buf, cap);
+            if(n){
+                w->env_reported = 1;
+                if(opcode_out) *opcode_out = 1;
+                if(fin_out) *fin_out = 0;
+                *out_len = (int)n;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    w->frag_stream = 0;
+    if(opcode_out) *opcode_out = w->skip_op;
+    if(fin_out) *fin_out = w->skip_fin;
+    if(w->env_active){
+        if(w->env_reported){
+            /* Envelope already delivered; only the tail needed discarding. */
+            w->env_active = 0; w->env_reported = 0;
+            *out_len = 0;
+            return 1;
+        }
+        log_msg("ws: drain end, envelope incomplete "
+                "(op=%d %s s=%d %s t=%d %s win=%zu)",
+                w->env.have_op, w->env.op,
+                w->env.have_s, w->env.s,
+                w->env.have_t, w->env.t, w->env.winlen);
+        size_t n = ws_env_render(&w->env, buf, cap);
+        w->env_active = 0; w->env_reported = 0;
+        if(n){ *out_len = (int)n; return 1; }
+    }
+    *out_len = -3;
+    return 1;
 }
 
 int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out){
@@ -414,31 +481,10 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                 }
             }
             if(w->skip_left==0){
-                if(opcode_out)*opcode_out=w->skip_op;
-                if(fin_out)*fin_out=w->skip_fin;
-                /* Drain finished. If the envelope never got reported, give it
-                 * one last chance; otherwise this frame was already seen. */
-                if(w->env_active){
-                    if(w->env_reported){
-                        /* Already delivered this frame's envelope; only the
-                         * tail needed discarding. Report "nothing yet" rather
-                         * than -3, which callers log as a lost frame. */
-                        w->env_active = 0; w->env_reported = 0;
-                        return 0;
-                    }
-                    /* No early report happened, so say what was actually
-                     * captured. Without this the console only shows a bare
-                     * timeout and the cause is invisible. */
-                    log_msg("ws: drain end, envelope incomplete "
-                            "(op=%d %s s=%d %s t=%d %s win=%zu)",
-                            w->env.have_op, w->env.op,
-                            w->env.have_s, w->env.s,
-                            w->env.have_t, w->env.t, w->env.winlen);
-                    size_t n = ws_env_render(&w->env, buf, cap);
-                    w->env_active = 0; w->env_reported = 0;
-                    if(n) return (int)n;
-                }
-                return -3; /* whole oversized frame skipped */
+                int rl = 0;
+                if(!ws_drain_complete(w, buf, cap, opcode_out, fin_out, &rl))
+                    continue; /* non-final fragment: wait for the next one */
+                return rl;
             }
         } else {
             size_t hdr; uint64_t plen;
@@ -450,42 +496,131 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                         b[0]&0x0f, (b[0]&0x80)!=0, (unsigned long long)plen, b[0], b[1]);
                     return -2;
                 }
-                /* Oversized: never buffer. Start the drain and scrape op/s/t as the
-                 * bytes go past, so a 12 MB READY costs a fixed 2 KB window.
-                 * Buffering it used to force rbuf to double to 16 MB, which
-                 * exhausted console memory across a long session (2026-10-09).
-                 * Size checked BEFORE arithmetic: hdr+plen could overflow
-                 * uint64 and smuggle a tiny "total" past the cap. */
-                if(plen > WS_BODY_MAX){
-                    if(wire_op == 0 || (wire_op == 1 && !fin)){
-                        log_msg("ws: oversized fragmented data frame; reconnecting");
+                /* Continuation frame of a fragmented message already being
+                 * streamed through ws_env (total size exceeded WS_BODY_MAX).
+                 * Drain it with the same skip_left machinery and keep feeding
+                 * the envelope/token scanner. */
+                if(w->frag_stream){
+                    if(wire_op != 0){
+                        log_msg("ws: expected continuation frame, got op=%d", wire_op);
                         return -2;
                     }
+                    w->rpos += hdr;
+                    w->skip_left = plen;
+                    w->skip_fin = fin;
+                    w->skip_op = 1;
+                    size_t avail2 = w->rlen - w->rpos;
+                    size_t take2 = avail2 < (size_t)w->skip_left
+                                   ? avail2 : (size_t)w->skip_left;
+                    if(take2){
+                        if(w->env_active){
+                            ws_env_feed(&w->env, w->rbuf + w->rpos, take2);
+                            ws_capture_token(w);
+                        }
+                        w->skip_left -= take2; w->rpos += take2;
+                    }
+                    if(w->rpos >= w->rlen){ w->rpos=0; w->rlen=0; }
+                    if(w->skip_left == 0){
+                        int rl = 0;
+                        if(!ws_drain_complete(w, buf, cap, opcode_out, fin_out, &rl))
+                            continue;
+                        return rl;
+                    }
+                    continue;
+                }
+                /* Fragmented data message (text start + continuations). Small
+                 * messages are buffered whole and reassembled below; as soon
+                 * as the total exceeds WS_BODY_MAX switch to streaming through
+                 * ws_env, seeding it with the fragments buffered so far. Real
+                 * READYs are multi-megabyte and may arrive fragmented. */
+                if(wire_op == 0 || (wire_op == 1 && !fin)){
+                    if(wire_op == 0 && !w->fragments.active){
+                        log_msg("ws: continuation without start");
+                        return -2;
+                    }
+                    if(wire_op == 1 && w->fragments.active){
+                        log_msg("ws: new data frame inside fragmented message");
+                        return -2;
+                    }
+                    uint64_t buffered = w->fragments.active
+                        ? (uint64_t)w->fragments.len : 0;
+                    if(plen > WS_BODY_MAX || buffered + plen > WS_BODY_MAX){
+                        ws_env_init(&w->env);
+                        w->env_active = 1;
+                        w->env_reported = 0;
+                        if(buffered){
+                            ws_env_feed(&w->env, w->fragments.data,
+                                        w->fragments.len);
+                            ws_frag_reset(&w->fragments);
+                            ws_capture_token(w);
+                        }
+                        log_msg("ws: streaming %s message (had %lluB, frame %lluB)",
+                                fin ? "oversized final" : "fragmented",
+                                (unsigned long long)buffered,
+                                (unsigned long long)plen);
+                        w->frag_stream = !fin;
+                        w->skip_op = 1;
+                        w->skip_fin = fin;
+                        w->skip_left = plen;
+                        w->rpos += hdr;
+                        size_t avail2 = w->rlen - w->rpos;
+                        size_t take2 = avail2 < (size_t)w->skip_left
+                                       ? avail2 : (size_t)w->skip_left;
+                        if(take2){
+                            ws_env_feed(&w->env, w->rbuf + w->rpos, take2);
+                            ws_capture_token(w);
+                            w->skip_left -= take2; w->rpos += take2;
+                        }
+                        if(w->rpos >= w->rlen){ w->rpos=0; w->rlen=0; }
+                        if(w->skip_left == 0){
+                            int rl = 0;
+                            if(!ws_drain_complete(w, buf, cap, opcode_out,
+                                                  fin_out, &rl))
+                                continue;
+                            return rl;
+                        }
+                        continue;
+                    }
+                }
+                /* Single oversized final data frame: never buffer. Stream
+                 * through ws_env so a 12 MB READY costs a fixed 2 KB window;
+                 * checking size before hdr+plen prevents uint64 overflow. */
+                if(plen > WS_BODY_MAX){
                     log_msg("ws: oversized frame op=%d fin=%d plen=%llu (streamed, body cap %u)",
                         b[0]&0x0f, (b[0]&0x80)!=0, (unsigned long long)plen, WS_BODY_MAX);
                     size_t avail = w->rlen - w->rpos;
                     size_t h = (hdr < avail) ? hdr : avail;
-                    w->rpos += h;                       /* eat the header */
+                    w->rpos += h;
                     size_t payload_here = avail - h;
-                    /* skip_left counts EVERY payload byte still to consume,
-                     * including the ones already sitting in rbuf. Passing
-                     * payload_here here was a double-count: ws_skip_plan()
-                     * subtracted them, then the drain below consumed them
-                     * again, so the drain ended early and the next parse
-                     * read mid-payload as a frame header (observed 2026-10-09
-                     * as op=10 plen=116 b1=0x3a b2=0x74 -- ':' and 't' from
-                     * the middle of READY's "d" object). */
-                    ws_skip_plan(plen, 0, &w->skip_left);
+                    if((uint64_t)payload_here > plen) payload_here = (size_t)plen;
+                    /* payload_here bytes are consumed and fed to the scanner
+                     * right now: subtract them from skip_left AND advance
+                     * rpos past them. Forgetting either double-feeds those
+                     * bytes and ends the drain mid-frame. */
+                    w->skip_left = plen - payload_here;
                     w->skip_op = wire_op;
                     w->skip_fin = fin;
-                    ws_env_init(&w->env);
-                    w->env_active = 1;
-                    w->env_reported = 0;
-                    if(payload_here){
-                        ws_env_feed(&w->env, w->rbuf + w->rpos, payload_here);
-                        ws_capture_token(w);
+                    w->frag_stream = 0;
+                    if(wire_op == 1){
+                        ws_env_init(&w->env);
+                        w->env_active = 1;
+                        w->env_reported = 0;
+                        if(payload_here){
+                            ws_env_feed(&w->env, w->rbuf + w->rpos, payload_here);
+                            ws_capture_token(w);
+                        }
+                    } else {
+                        w->env_active = 0;
+                        w->env_reported = 0;
                     }
+                    w->rpos += payload_here;
                     if(w->rpos >= w->rlen){ w->rpos=0; w->rlen=0; }
+                    if(w->skip_left == 0){
+                        int rl = 0;
+                        if(!ws_drain_complete(w, buf, cap, opcode_out, fin_out, &rl))
+                            continue;
+                        return rl;
+                    }
                     continue;
                 }
                 uint64_t total = (uint64_t)hdr + plen;
@@ -506,11 +641,6 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                     }
                 }
                 if((uint64_t)(w->rlen-w->rpos) >= total){
-                    if(plen > WS_BODY_MAX &&
-                       (wire_op == 0 || (wire_op == 1 && !fin))){
-                        log_msg("ws: oversized fragmented data frame; reconnecting");
-                        return -2;
-                    }
                     if(wire_op == 0 || wire_op == 1){
                         const unsigned char *message = NULL;
                         size_t message_len = 0;
@@ -532,10 +662,14 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                             ws_frag_reset(&w->fragments);
                             return -3;
                         }
+                        /* Feed the envelope/token scraper for EVERY message,
+                         * not just ones bigger than the caller's buffer: a
+                         * READY that fits in 2 KB can still carry a rotated
+                         * auth_token. */
+                        ws_env_init(&w->env);
+                        ws_env_feed(&w->env, message, message_len);
+                        ws_capture_token(w);
                         if(message_len >= cap){
-                            ws_env_init(&w->env);
-                            ws_env_feed(&w->env, message, message_len);
-                            ws_capture_token(w);
                             size_t n = ws_env_render(&w->env, buf, cap);
                             ws_frag_reset(&w->fragments);
                             if(opcode_out)*opcode_out=1;
@@ -562,51 +696,8 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
                 }
             }
             if(w->rlen == w->rcap){
-                /* A full buffer during a drain is NORMAL, not a fault: an
-                 * oversized frame is by definition larger than the buffer, so
-                 * the drain can only make progress by discarding what is
-                 * buffered. Bailing out here wiped the buffer and returned -2
-                 * with skip_left outstanding, which left the socket mid-frame
-                 * and made the next parse read JSON payload as a frame header
-                 * (observed: op=2 fin=0 plen=125 b1=0x22 -- a quote byte).
-                 * Consume against skip_left instead; the loop below refills
-                 * from TLS, so no headroom is actually needed. */
-                if(w->skip_left > 0){
-                    size_t take = (size_t)w->skip_left;
-                    if(take > w->rlen) take = w->rlen;
-                    if(take && w->env_active){
-                        ws_env_feed(&w->env, w->rbuf + w->rpos, take);
-                        ws_capture_token(w);
-                    }
-                    w->skip_left -= take;
-                    w->rpos += take;
-                    if(w->rpos >= w->rlen){ w->rpos=0; w->rlen=0; }
-                    if(w->env_active && !w->env_reported && ws_env_complete(&w->env)){
-                        size_t n = ws_env_render(&w->env, buf, cap);
-                        if(n){
-                            w->env_reported = 1;
-                            if(opcode_out)*opcode_out = w->skip_op;
-                            if(fin_out)*fin_out = w->skip_fin;
-                            return (int)n;
-                        }
-                    }
-                    if(w->skip_left == 0){
-                        if(opcode_out)*opcode_out = w->skip_op;
-                        if(fin_out)*fin_out = w->skip_fin;
-                        if(w->env_active){
-                            if(w->env_reported){
-                                w->env_active = 0; w->env_reported = 0;
-                                return 0;
-                            }
-                            size_t n = ws_env_render(&w->env, buf, cap);
-                            w->env_active = 0; w->env_reported = 0;
-                            if(n) return (int)n;
-                        }
-                        return -3;
-                    }
-                    continue;
-                }
-                /* full with no parseable frame and no drain: give up cleanly */
+                /* skip_left is 0 in this branch (the drain runs above), and
+                 * the buffer is full with no complete parseable frame. */
                 log_msg("ws: buffer full with no frame; dropping %zuB and reconnecting", w->rlen);
                 w->rpos=0; w->rlen=0; return -2;
             }
@@ -621,28 +712,38 @@ int ws_recv_frame(ws_t *w, char *buf, size_t cap, int *opcode_out, int *fin_out)
 int ws_close(ws_t *w){
     if(!w) return -1;
     if(!w->connected){
+        /* A fault during ws_connect() can leave tls/fd assigned while
+         * connected is still 0; close them so supervisor retries don't leak. */
+        if(w->tls){
+            tls_free((tls_ctx_t*)w->tls); w->tls=NULL; /* closes w->fd */
+        } else if(w->fd >= 0){
+#ifdef ORBISRPC_SDK_PAYLOAD
+            close(w->fd);
+#else
+            sceNetSocketClose(w->fd);
+#endif
+        }
+        w->fd=-1; w->sock=-1;
         if(w->rbuf) memset(w->rbuf, 0, w->rcap);
         free(w->rbuf); w->rbuf=NULL; w->rcap=0; w->rlen=0; w->rpos=0;
-        memset(w->rotated_token, 0, sizeof w->rotated_token);
-        memset(w->qos_token, 0, sizeof w->qos_token);
-        memset(&w->env, 0, sizeof w->env);
+            memset(&w->env, 0, sizeof w->env);
         ws_frag_reset(&w->fragments);
+        w->frag_stream = 0; w->env_active = 0; w->env_reported = 0;
         return 0;
     }
-    ws_send_control(w, 0x8, NULL, 0); /* best-effort masked CLOSE */
-    tls_free((tls_ctx_t*)w->tls);
-#ifdef ORBISRPC_SDK_PAYLOAD
-    close(w->fd);
-#else
-    sceNetSocketClose(w->fd);
-#endif
+    {
+        static const unsigned char close_ok[2] = { 0x03, 0xE8 }; /* 1000 */
+        ws_send_control(w, 0x8, close_ok, sizeof close_ok); /* best-effort masked CLOSE */
+    }
+    tls_free((tls_ctx_t*)w->tls);     /* closes w->fd */
     if(w->rbuf) memset(w->rbuf, 0, w->rcap);
     free(w->rbuf); w->rbuf=NULL; w->rcap=0;
-    memset(w->rotated_token, 0, sizeof w->rotated_token);
-    memset(w->qos_token, 0, sizeof w->qos_token);
+    /* rotated_token is deliberately NOT cleared here: the daemon persists it
+     * after the tick that returned the close, and clearing it on ws_close
+     * lost a captured rotation. discord_clear_credentials() wipes it. */
     memset(&w->env, 0, sizeof w->env);
     ws_frag_reset(&w->fragments);
     w->connected=0; w->sock=-1; w->tls=NULL; w->fd=-1; w->rlen=0; w->rpos=0;
-    w->skip_left=0;
+    w->skip_left=0; w->frag_stream=0; w->env_active=0; w->env_reported=0;
     return 0;
 }

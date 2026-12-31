@@ -1,13 +1,14 @@
 /* pkgzone.c - see pkgzone.h. */
 #include "pkgzone.h"
 #include "log.h"
-#include "retro.h"
+#include "bigapp.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
 #ifdef ORBISRPC_SDK_PAYLOAD
 #include "tls.h"
 #include "updater_http.h"
+#include "netresolve.h"
 #include <sys/socket.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -18,32 +19,9 @@
 #define PKGZONE_BOILERPLATE "Install HB-Store on your Playstation"
 
 int pkgzone_wants(const char *title_id){
-    if(!title_id) return 0;
-    size_t n = strlen(title_id);
-    if(n != 9) return 0;
-    /* Shape first: this only makes sense for a real TITLEID-shaped id. */
-    for(size_t i = 0; i < n; i++){
-        char c = title_id[i];
-        if(!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
-    }
-    /* Retail titles are served by Sony TMDB; never ask a third party about
-     * them, and never pay the latency. */
-    if(!strncmp(title_id, "CUSA", 4)) return 0;
-    /* Retro ids belong to retro-games, which indexes them. Ask the function
-     * that owns the prefix tables so this cannot drift from them: the
-     * hand-written list that used to live here was missing SCUS, so
-     * SCUS97399 was scraped here forever (302/500 every poll) while
-     * retro-games -- which has it -- was never consulted. */
-    if(retro_wants(title_id)) return 0;
-    /* Homebrew that targets a retro platform (self-hosted, custom-built).
-     * retro.c does not list these and neither index carries them -- checked
-     * all three: HARC/ELUA/ELUS/ELPM are 0 entries everywhere. So they stay
-     * out of retro-games but still belong here rather than falling through
-     * to a guaranteed miss. */
-    if(!strncmp(title_id, "HARC", 4) || !strncmp(title_id, "ELUA", 4) ||
-       !strncmp(title_id, "ELUS", 4) || !strncmp(title_id, "ELPM", 4))
-        return 0;
-    return 1;
+    /* One predicate with the daemon's show_homebrew gate (see bigapp.h):
+     * valid 9-char TITLEID, not CUSA/NPXS/retro/HARC-ELUA-ELUS-ELPM. */
+    return is_homebrew_id(title_id);
 }
 
 /* --- pure scrape ----------------------------------------------------- */
@@ -74,7 +52,7 @@ static void squeeze(char *dst, size_t cap, const char *src, size_t len){
             /* &amp; &quot; &#39; &nbsp; &amp; — enough for a heading */
             if(i + 4 < len && !strncmp(src + i, "&amp;", 5)){ dst[o++] = '&'; i += 4; continue; }
             if(i + 5 < len && !strncmp(src + i, "&quot;", 6)){ dst[o++] = '"'; i += 5; continue; }
-            if(i + 4 < len && !strncmp(src + i, "&nbsp;", 6)){ dst[o++] = ' '; i += 5; continue; }
+            if(i + 6 <= len && !strncmp(src + i, "&nbsp;", 6)){ dst[o++] = ' '; i += 5; continue; }
             if(i + 4 < len && !strncmp(src + i, "&#39;", 5)){ dst[o++] = '\''; i += 4; continue; }
         }
         /* headings are single-line; collapse any whitespace run */
@@ -149,30 +127,9 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
     snprintf(host, sizeof host, "%s", PKGZONE_HOST);
     snprintf(path, sizeof path, "/details/%s", title_id);
 
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if(getaddrinfo(host, "443", &hints, &res) != 0 || !res){
-        log_msg("pkgzone: dns fail for %s", host);
-        if(res) freeaddrinfo(res);
-        return -1;
-    }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if(fd < 0){ freeaddrinfo(res); log_msg("pkgzone: socket fail errno=%d", errno); return -1; }
-    if(connect(fd, res->ai_addr, (unsigned)res->ai_addrlen) != 0){
-        int e = errno;
-        freeaddrinfo(res);
-        close(fd);
-        log_msg("pkgzone: connect %s:443 fail errno=%d", host, e);
-        return -1;
-    }
-    freeaddrinfo(res);
-
-    tls_ctx_t *t = tls_start(fd, host);
-    if(!t){
-        close(fd);
-        log_msg("pkgzone: tls handshake failed (see tls: lines above)");
+    tls_ctx_t *t = NULL;
+    if(netresolve_tls_connect(host, 443, 5, 12, 0, &t, NULL) != 0){
+        log_msg("pkgzone: connect/tls fail for %s", host);
         return -1;
     }
 
@@ -198,10 +155,11 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
     }
     raw[total] = 0;
 
-    int status = 0, blen = 0;
+    int status = 0;
+    size_t blen = 0;
     char loc[256];
     char *body = upd_parse_response(raw, total, PKGZONE_MAX_HTML, &status,
-                                    (size_t *)&blen, loc, sizeof loc);
+                                    &blen, loc, sizeof loc);
     if(!body){ log_msg("pkgzone: unparseable HTTP response (%zu bytes)", total); goto done; }
     if(status != 200){
         log_msg("pkgzone: status %d", status);
@@ -209,7 +167,7 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
         rc = -1;
         goto done;
     }
-    if(pkgzone_parse(body, (size_t)blen, title_id, name, name_cap,
+    if(pkgzone_parse(body, blen, title_id, name, name_cap,
                      url, url_cap) == 0){
         log_msg("pkgzone: %s -> %s", title_id, name);
         rc = 0;
@@ -220,7 +178,6 @@ int pkgzone_resolve(const char *title_id, char *name, size_t name_cap,
 
 done:
     tls_free(t);
-    close(fd);
     return rc;
 }
 #else

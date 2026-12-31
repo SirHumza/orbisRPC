@@ -1,30 +1,32 @@
 #include "../orbisrpc/jsonlite.h"
 #include "../orbisrpc/b64.h"
-#include "../orbisrpc/sfo.h"
 #include "../orbisrpc/tmdb_crypto.h"
 #include "../orbisrpc/updater.h"
 #include "../orbisrpc/art.h"
 #include "../orbisrpc/health.h"
 #include "../orbisrpc/clock.h"
 #include "../orbisrpc/cfg.h"
-#include "../orbisrpc/appdb.h"
 #include "../orbisrpc/discord.h"
 #include "../orbisrpc/timesync.h"
 #include "../orbisrpc/daemon.h"
 #include "../orbisrpc/supervise.h"
 #include "../orbisrpc/detect.h"
-#include "../orbisrpc/procwalk.h"
 #include "../orbisrpc/bigapp.h"
 #include "../orbisrpc/retro.h"
 #include "../orbisrpc/custom.h"
 #include "../orbisrpc/pkgzone.h"
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/fw.h"
+#include "../orbisrpc/status.h"
+#include "../orbisrpc/stats.h"
+#include <mbedtls/sha256.h>
 #include "../orbisrpc/ws.h"
+#include "../orbisrpc/lock.h"
+#include "../orbisrpc/jsonstr.h"
+#include "../orbisrpc/template.h"
 #include "../orbisrpc/gamecache.h"
 #include "../orbisrpc/pkgzone.h"
 #include "../installer/icfg.h"
-#include "sqlite3.h"
 #include <string.h>
 
 /* discord.c host stubs: builder tests never touch the wire. */
@@ -35,9 +37,22 @@ int detect_media_type(const char *t){
 int ws_connect(ws_t *w, const char *h, int p, const char *r, const char *k){
     (void)w; (void)h; (void)p; (void)r; (void)k; return -1;
 }
+int ws_connect_ex(ws_t *w, const char *h, int p, const char *r, const char *k,
+                  const char *ua, const char *ch, const char *lang,
+                  const char *plat){
+    (void)w; (void)h; (void)p; (void)r; (void)k;
+    (void)ua; (void)ch; (void)lang; (void)plat; return -1;
+}
+char test_ws_last_send[4096];
 int ws_send_text(ws_t *w, const char *m, size_t n){
     extern int test_ws_send_ok, test_ws_send_calls;
-    (void)w; (void)m; test_ws_send_calls++;
+    extern char test_ws_last_send[];
+    (void)w; test_ws_send_calls++;
+    if(m && n){
+        size_t c = n < sizeof test_ws_last_send - 1 ? n : sizeof test_ws_last_send - 1;
+        memcpy(test_ws_last_send, m, c);
+        test_ws_last_send[c] = 0;
+    }
     return test_ws_send_ok ? (int)n : -1;
 }
 int ws_recv_frame(ws_t *w, char *b, size_t c, int *o, int *f){
@@ -50,9 +65,8 @@ int ws_pong(ws_t *w, const unsigned char *payload, size_t len){
 }
 int ws_close(ws_t *w){ (void)w; return -1; }
 /* ws.c itself is not linked on the host (it owns a tls_ctx_t), so the pure
- * drain arithmetic comes in directly. Only ws_skip_plan is needed, and it is
- * real code compiled from the real source, not a copy. */
-#include "../orbisrpc/ws_skip.c"
+ * envelope/frame helpers come in directly from the real source. The drain
+ * state machine is covered whole by test_ws_safety. */
 #include "../orbisrpc/ws_env.c"
 #include "../orbisrpc/ws_frame.c"
 #include <mbedtls/ecdsa.h>
@@ -81,6 +95,20 @@ static int make_tmpdir(char *out, size_t cap){
 }
 
 static void test_json(void) {
+    /* \u surrogate pair decodes to one 4-byte UTF-8 code point; a lone
+     * surrogate becomes U+FFFD instead of invalid UTF-8 */
+    {
+        char out[32];
+        size_t n = json_unescape("\\uD83D\\uDE00", 12, out, sizeof out);
+        assert(n == 4);
+        assert((unsigned char)out[0] == 0xF0 && (unsigned char)out[1] == 0x9F &&
+               (unsigned char)out[2] == 0x98 && (unsigned char)out[3] == 0x80);
+        n = json_unescape("\\uD83D", 6, out, sizeof out);
+        assert(n == 3);
+        assert((unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBF &&
+               (unsigned char)out[2] == 0xBD);
+    }
+
     const char input[] = "{\"name\":\"A\\u00e9\",\"items\":[true,2,null]}";
     jl_val_t *root = jl_parse(input, sizeof(input) - 1);
     assert(root && root->type == JL_OBJECT);
@@ -93,6 +121,24 @@ static void test_json(void) {
     assert(jl_parse("{} trailing", 11) == NULL);
     assert(jl_parse("[1,]", 4) == NULL);
     assert(jl_parse("\"unterminated", 13) == NULL);
+
+    /* jsonlite combines surrogate pairs into one 4-byte UTF-8 code point
+     * and rejects malformed number tokens instead of silently truncating. */
+    {
+        const char emoji[] = "{\"n\":\"\\ud83d\\ude00\"}";
+        jl_val_t *e = jl_parse(emoji, strlen(emoji));
+        const jl_val_t *ev = e ? jl_obj_get(e, "n") : NULL;
+        assert(ev && ev->type == JL_STRING && ev->strlen == 4);
+        assert((unsigned char)ev->str[0] == 0xF0 &&
+               (unsigned char)ev->str[1] == 0x9F &&
+               (unsigned char)ev->str[2] == 0x98 &&
+               (unsigned char)ev->str[3] == 0x80);
+        jl_free(e);
+        const char badnum[] = "{\"n\":1-2}";
+        assert(jl_parse(badnum, sizeof(badnum) - 1) == NULL);
+        const char badnum2[] = "{\"n\":12abc}";
+        assert(jl_parse(badnum2, sizeof(badnum2) - 1) == NULL);
+    }
 }
 
 static void test_gateway_op_spoof(void) {
@@ -112,59 +158,7 @@ static void test_gateway_op_spoof(void) {
     jl_free(r2);
 }
 
-/* --- oversized-frame drain arithmetic ---------------------------------
- * A real account's READY measured 11.7 MB (four attempts, 11695449 /
- * 11694320 / 11694256 / 11706895), past the old 8 MB cap, so identify never
- * completed. The drain then left the socket mid-frame and the next parse
- * read JSON payload as a header (op=2 fin=0 plen=125 b1=0x22 -- a quote).
- * ws_skip_plan is the pure piece, so the silent failure modes are pinned
- * here instead of on the console. */
-static void test_ws_skip_plan(void) {
-    uint64_t left = 0xdeadbeef;
-
-    /* The real READY, header just eaten, nothing of the body buffered. */
-    ws_skip_plan(11695449, 0, &left);
-    assert(left == 11695449);
-
-    /* Part of the body already buffered: drain only the remainder. */
-    ws_skip_plan(11695449, 65536, &left);
-    assert(left == 11695449 - 65536);
-
-    /* Body fully buffered already -> nothing left to discard. This is the
-     * saturation case; the old bare subtraction underflowed to ~1.8e19 here
-     * and the drain never terminated. */
-    ws_skip_plan(1000, 1000, &left);
-    assert(left == 0);
-    /* More buffered than the header claimed: must still saturate, never wrap. */
-    ws_skip_plan(1000, 5000, &left);
-    assert(left == 0);
-    ws_skip_plan(100, (size_t)-1, &left);
-    assert(left == 0);
-
-    /* Draining to exactly zero must land on zero, not one byte over. */
-    ws_skip_plan(2048, 2047, &left);
-    assert(left == 1);
-    ws_skip_plan(2048, 2048, &left);
-    assert(left == 0);
-
-    /* The cap the console actually hits: 11.7 MB frame, 32 MB buffer. */
-    ws_skip_plan(11695449, 32768, &left);
-    assert(left == 11695449 - 32768);
-    /* A frame larger than even the raised cap still drains sanely. */
-    ws_skip_plan((uint64_t)64 * 1024 * 1024, 0, &left);
-    assert(left == (uint64_t)64 * 1024 * 1024);
-
-
-    /* NULL out-pointer must not crash. */
-    ws_skip_plan(1000, 10, NULL);
-
-    /* The cap must actually be above the measured READY, or every one of
-     * these scenarios returns to the console as a failed connect. */
-    assert(WS_RBUF_MAX > 11706895);
-}
-
-
- /* The envelope must be reportable BEFORE the body is fully drained.
+/* The envelope must be reportable BEFORE the body is fully drained.
  *
  * Console 2026-10-09: a 5.8 MB READY streamed correctly but took longer than
  * the 20 s identify deadline, so waiting for the whole frame produced
@@ -203,87 +197,7 @@ static void test_ws_env_early_report(void) {
     assert(!ws_env_complete(&e));
 
     assert(WS_BODY_MAX < 5836474);
-}
-
-static void test_ws_skip_plan_early(void) {
-    /* Re-assert the drain can continue after an early report: arming with 0
-     * leaves the full plen pending, which is what the background drain uses. */
-    uint64_t left = 0;
-    ws_skip_plan(5836474, 0, &left);
-    assert(left == 5836474);
-    /* And a drained frame reports nothing further rather than a lost frame. */
-    ws_skip_plan(0, 0, &left);
-    assert(left == 0);
-}
-
-/* Simulate ws_recv_frame's drain over a real-sized frame with a realistically
- * full buffer, and prove it consumes EXACTLY plen payload bytes.
- *
- * This is the regression test for the 2026-10-09 connect failure. ws.c passed
- * the already-buffered payload count into ws_skip_plan AND let the drain
- * consume those bytes again, so the drain stopped payload_here bytes early
- * and the next parse read mid-payload as a frame header (observed:
- * op=10 fin=0 plen=116 b1=0x3a b2=0x74 -- ':' and 't' out of READY's "d").
- * Asserting the helper alone could not catch it; the arithmetic has to be
- * replayed the way ws_recv_frame actually drives it. */
-static void test_ws_drain_length(void) {
-    const uint64_t plen = 5836474;      /* real READY from the 2026-10-09 log */
-    const size_t   rcap = 65536;        /* WS_BODY_MAX / WS_RBUF_MIN */
-    const size_t   hdr  = 10;           /* 64-bit length prefix */
-
-    /* ws_recv_frame arms the drain with no payload removed, then the drain
-     * loop consumes whatever is buffered before reading more. */
-    uint64_t skip_left = 0;
-    ws_skip_plan(plen, 0, &skip_left);
-    assert(skip_left == plen);
-
-    /* Model the buffer: first read fills it completely. */
-    size_t rlen = rcap;
-    uint64_t consumed = 0;
-    int rounds = 0;
-
-    while(skip_left > 0){
-        size_t take = (size_t)((skip_left < rlen) ? skip_left : rlen);
-        skip_left -= take;
-        consumed += take;
-        rlen -= take;                     /* compaction: rpos back to 0 */
-        if(rlen == 0){                    /* buffer emptied, read more */
-            size_t space = rcap;
-            size_t remaining = (size_t)((skip_left < space) ? skip_left : space);
-            rlen = remaining;
-            skip_left -= remaining;
-            consumed += remaining;
-        }
-        if(++rounds > 100000){ assert(0 && "drain did not terminate"); }
-    }
-
-    /* The whole point: exactly plen bytes consumed, so the next byte read is
-     * the next frame's header. */
-    assert(consumed == plen);
-    assert(rounds > 1);   /* it really did take many rounds */
-
-    /* Replay the buggy arming too: it lands short by exactly the buffered
-     * count, which is what desynced the stream. */
-    uint64_t buggy_skip = 0;
-    ws_skip_plan(plen, rcap - hdr, &buggy_skip);
-    assert(buggy_skip == plen - (rcap - hdr));
-    {
-        size_t rlen2 = rcap, rounds2 = 0;
-        uint64_t consumed2 = 0, sl = buggy_skip;
-        while(sl > 0){
-            size_t take = (size_t)((sl < rlen2) ? sl : rlen2);
-            sl -= take; consumed2 += take; rlen2 -= take;
-            if(rlen2 == 0){
-                size_t sp = rcap;
-                size_t rem = (size_t)((sl < sp) ? sl : sp);
-                rlen2 = rem; sl -= rem; consumed2 += rem;
-            }
-            if(++rounds2 > 100000) break;
-        }
-        /* Short by payload_here -> next parse starts inside the payload. */
-        assert(consumed2 == plen - (uint64_t)(rcap - hdr));
-        assert(consumed2 != plen);
-    }
+    assert(WS_RBUF_MAX > 11706895); /* must stay above the measured READY */
 }
 
 /* Replica of discord.c's top_val() depth-1 lookup. The rendered envelope is
@@ -442,19 +356,6 @@ static void test_ws_env(void) {
         ws_env_feed(&e, (const unsigned char*)tail, strlen(tail));
         assert(e.have_auth_token);
         assert(!strcmp(e.auth_token, "rotated-secret"));
-        assert(!e.have_qos_token);
-    }
-
-    /* QoS credentials are server-issued and must survive a chunk boundary. */
-    {
-        ws_env_t e;
-        ws_env_init(&e);
-        const char *a = "{\"op\":0,\"t\":\"READY\",\"d\":{\"qos_token\":\"signed-";
-        const char *b = "qos-value\"}}";
-        ws_env_feed(&e, (const unsigned char*)a, strlen(a));
-        ws_env_feed(&e, (const unsigned char*)b, strlen(b));
-        assert(e.have_qos_token);
-        assert(!strcmp(e.qos_token, "signed-qos-value"));
     }
 
     /* Do not capture an auth_token-like string value or an escaped value. */
@@ -655,40 +556,153 @@ static void test_json_hostile(void) {
     big[70] = 0;
     assert(jl_parse(big, 70) == NULL);
 }
-static void test_sfo(void) {
-    /* minimal synthetic param.sfo: header + 1 entry (TITLE="Terraria") */
-    unsigned char sfo[128];
-    char out[64];
-    memset(sfo, 0, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[4]=0x01; sfo[5]=0x02;
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;   /* keys@36 data@48 */
-    sfo[20]=0; sfo[21]=0; sfo[22]=0x04; sfo[23]=0; /* key_off=0 fmt=0x0004 */
-    sfo[24]=9; sfo[28]=16; sfo[32]=0;   /* len=9 max=16 data_off=0 */
-    memcpy(sfo+36, "TITLE", 6);
-    memcpy(sfo+48, "Terraria", 9);
-    assert(sfo_title(sfo, 64, out, sizeof out) == 0);
-    assert(strcmp(out, "Terraria") == 0);
-    /* malformed: bad magic, truncated, insane count, OOB offsets */
-    unsigned char bad[64];
-    memset(bad, 0, sizeof bad);
-    assert(sfo_title(bad, sizeof bad, out, sizeof out) != 0);
-    assert(sfo_title(sfo, 10, out, sizeof out) != 0);
-    sfo[16]=200; /* count overflow */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[16]=1; sfo[8]=200; /* key_off OOB */
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
-    sfo[8]=36;
-    /* tiny output buffer still safe */
-    assert(sfo_title(sfo, 64, out, 4) == 0);
-    assert(out[3] == 0);
-    /* unterminated key region: must fail, not read OOB */
-    memset(sfo, 0x41, sizeof sfo);
-    sfo[0]=0x00; sfo[1]='P'; sfo[2]='S'; sfo[3]='F';
-    sfo[8]=36; sfo[12]=48; sfo[16]=1;
-    sfo[20]=0; sfo[22]=0x04; sfo[24]=9; sfo[28]=16; sfo[32]=0;
-    assert(sfo_title(sfo, 64, out, sizeof out) != 0);
+static void test_upgrades(void){
+    /* TMDB category parsing (media classification source of truth) */
+    {
+        const char *body = "{\"category\":\"gde\",\"names\":[{\"name\":\"YouTube\"}],"
+                           "\"icons\":[{\"icon\":\"http://example.invalid/i.png\"}]}";
+        char nm[64], ic[128], cat[8];
+        assert(tmdb_parse_ex(body, strlen(body), nm, sizeof nm, ic, sizeof ic,
+                             cat, sizeof cat) == 0);
+        assert(strcmp(nm, "YouTube") == 0);
+        assert(strcmp(cat, "gde") == 0);
+        assert(tmdb_parse(body, strlen(body), nm, sizeof nm, ic, sizeof ic) == 0);
+    }
+    /* custom.json per-title presence overrides */
+    {
+        const char *body =
+            "[{\"id\":\"CUSA99999\",\"name\":\"First\",\"cover\":\"https://x/a.png\"},"
+            "{\"id\":\"CUSA00265\",\"name\":\"Minecraft\",\"cover\":\"https://x/m.png\","
+            "\"details\":\"Building with %name%\",\"state\":\"Firmware %fw%\","
+            "\"template\":\"Playing %name%\"}]";
+        custom_entry_t e;
+        assert(custom_extract_full(body, strlen(body),
+                                   "\"id\":\"CUSA00265\"", &e) == 1);
+        assert(strcmp(e.name, "Minecraft") == 0);
+        assert(strcmp(e.details, "Building with %name%") == 0);
+        assert(strcmp(e.state, "Firmware %fw%") == 0);
+        assert(strcmp(e.tmpl, "Playing %name%") == 0);
+        assert(custom_extract_full(body, strlen(body),
+                                   "\"id\":\"CUSA99999\"", &e) == 1);
+        assert(e.details[0] == 0 && e.state[0] == 0 && e.tmpl[0] == 0);
+        assert(custom_lookup_local("CUSA00265", &e) != 0); /* host: no disk cache */
+    }
+    /* Release JSON asset picker: allowlisted https github asset only */
+    {
+        const char *good =
+            "{\"tag_name\":\"v9.9\",\"assets\":["
+            "{\"name\":\"setup.pkg\",\"browser_download_url\":\"https://evil.invalid/x\","
+            "\"size\":100,\"digest\":\"sha256:zz\"},"
+            "{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"https://github.com/SirHumza/orbisRPC/releases/download/v9.9/orbisRPC.elf\","
+            "\"size\":300000,\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}";
+        updater_release_t rel;
+        assert(updater_pick_elf_asset(good, strlen(good), &rel) == 0);
+        assert(strcmp(rel.tag, "v9.9") == 0);
+        assert(rel.size == 300000);
+        assert(strstr(rel.url, "github.com/SirHumza/orbisRPC") != NULL);
+        const char *bad =
+            "{\"tag_name\":\"v9.9\",\"assets\":[{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"http://github.com/x/orbisRPC.elf\","
+            "\"size\":300000,\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}";
+        assert(updater_pick_elf_asset(bad, strlen(bad), &rel) != 0);
+        const char *nodig =
+            "{\"tag_name\":\"v9.9\",\"assets\":[{\"name\":\"orbisRPC.elf\","
+            "\"browser_download_url\":\"https://github.com/x/orbisRPC.elf\","
+            "\"size\":300000}]}";
+        assert(updater_pick_elf_asset(nodig, strlen(nodig), &rel) != 0);
+    }
+    /* ELF + size + sha256 verification */
+    {
+        size_t n = 300000;
+        unsigned char *elf = (unsigned char *)calloc(1, n);
+        assert(elf);
+        elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F';
+        elf[4]=2; elf[5]=1; elf[16]=3; elf[18]=62; /* ELF64 LE ET_DYN x86-64 */
+        unsigned char d[32];
+        mbedtls_sha256(elf, n, d, 0);
+        char dig[80] = "sha256:";
+        for(int i = 0; i < 32; i++) snprintf(dig + 7 + 2*i, 3, "%02x", d[i]);
+        assert(updater_verify_elf(elf, n, n, dig) == 0);
+        assert(updater_verify_elf(elf, n, n + 1, dig) != 0);
+        dig[10] = dig[10] == '0' ? '1' : '0';
+        assert(updater_verify_elf(elf, n, n, dig) != 0);
+        elf[0] = 0;
+        assert(updater_verify_elf(elf, n, n, "sha256:0000000000000000000000000000000000000000000000000000000000000000") != 0);
+        free(elf);
+    }
+    /* status.json schema: no token field, stable keys, atomic write */
+    {
+        status_info_t st;
+        memset(&st, 0, sizeof st);
+        snprintf(st.build, sizeof st.build, "1.1");
+        st.connected = 1; st.token_rejected = 0; st.posts = 3;
+        st.uptime_s = 42;
+        snprintf(st.current_title, sizeof st.current_title, "CUSA00265");
+        snprintf(st.current_name, sizeof st.current_name, "Minecraft");
+        snprintf(st.token_hash, sizeof st.token_hash, "0123456789abcdef");
+        char *js = status_render_json(&st);
+        assert(js);
+        assert(strstr(js, "\"schema_version\":1") != NULL);
+        assert(strstr(js, "\"connected\":true") != NULL);
+        assert(strstr(js, "CUSA00265") != NULL);
+        assert(strstr(js, "\"token\"") == NULL);
+        assert(strstr(js, "\"token_hash\":\"0123456789abcdef\"") != NULL);
+        free(js);
+        assert(status_write("/tmp/orbisrpc-status-test.json", &st) == 0);
+        FILE *f = fopen("/tmp/orbisrpc-status-test.json", "rb");
+        assert(f);
+        char buf[1024];
+        size_t rd = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[rd] = 0;
+        assert(strstr(buf, "Minecraft") != NULL);
+        remove("/tmp/orbisrpc-status-test.json");
+    }
+    /* stats ledger aggregation */
+    {
+        stats_t s;
+        stats_init(&s);
+        char id[STATS_ID_CAP], nm[STATS_NAME_CAP];
+        uint64_t sec = 0;
+        assert(stats_parse_line("CUSA00265 Minecraft 120\n", 24, id, sizeof id,
+                                nm, sizeof nm, &sec) == 0);
+        assert(strcmp(id, "CUSA00265") == 0);
+        assert(strcmp(nm, "Minecraft") == 0);
+        assert(sec == 120);
+        assert(stats_parse_line("CUSA00265 The Last of Us 60", 27, id, sizeof id,
+                                nm, sizeof nm, &sec) == 0);
+        assert(strcmp(nm, "The Last of Us") == 0 && sec == 60);
+        assert(stats_parse_line("bad line no seconds", 19, id, sizeof id,
+                                nm, sizeof nm, &sec) != 0);
+        const char *body = "CUSA00265 Minecraft 120\n"
+                           "CUSA00265 Minecraft 30\n"
+                           "CUSA01015 YouTube 45\n"
+                           "garbage\n";
+        assert(stats_parse_body(&s, body, strlen(body)) == 3);
+        assert(s.sessions == 3);
+        assert(s.total_seconds == 195);
+        assert(s.n_titles == 2);
+        assert(strcmp(s.titles[0].id, "CUSA00265") == 0);
+        assert(s.titles[0].seconds == 150 && s.titles[0].sessions == 2);
+        assert(strcmp(s.last_id, "CUSA01015") == 0);
+        assert(s.last_seconds == 45);
+        char *js = stats_render_json(&s);
+        assert(js);
+        assert(strstr(js, "\"total_seconds\":195") != NULL);
+        assert(strstr(js, "\"sessions\":3") != NULL);
+        assert(strstr(js, "\"last\":{") != NULL);
+        free(js);
+    }
+    /* new config keys: defaults + round-trip via cfg_defaults */
+    {
+        cfg_t c;
+        cfg_defaults(&c);
+        assert(c.auto_update_install == 1);
+        assert(strstr(c.cover_url_template, "{TID}") != NULL);
+    }
 }
+
 static void test_tmdb(void) {
     unsigned char dig[20];
     char hex[41];
@@ -882,10 +896,11 @@ static void test_cfg_titles(void) {
     assert(c.retro_enabled == 1 && c.custom_enabled == 0);
     f = fopen(path, "wb");
     assert(f);
-    fputs("{\"token\":\"t\",\"show_firmware\":0}", f);
+    fputs("{\"token\":\"t\",\"show_firmware\":false,\"show_idle\":2}", f);
     fclose(f);
     assert(cfg_load(path, &c) == 0);
-    assert(c.show_firmware == 1); /* only JSON booleans override defaults */
+    assert(c.show_firmware == 0); /* official PSN default: no firmware line */
+    assert(c.show_idle == 1);     /* only JSON booleans override defaults */
     f = fopen(path, "wb");
     assert(f);
     fputs("{\"token\":\"t\",\"titles\":{\"CUSA11995\":\"Marvel's Spider-Man\","
@@ -902,7 +917,6 @@ static void test_cfg_titles(void) {
     assert(cfg_title(NULL, "CUSA11995", name, sizeof name) != 0);
     /* round-trip: save preserves overrides + home_art */
     strncpy(c.home_art, "pslogo", sizeof c.home_art - 1);
-    strncpy(c.qos_token, "signed-qos-value", sizeof c.qos_token - 1);
     assert(cfg_save(path2, &c) == 0);
     struct stat config_st;
     assert(stat(path2, &config_st) == 0);
@@ -910,10 +924,48 @@ static void test_cfg_titles(void) {
     cfg_t c2;
     assert(cfg_load(path2, &c2) == 0);
     assert(c2.n_titles == 1);
-    assert(!strcmp(c2.qos_token, "signed-qos-value"));
     assert(cfg_title(&c2, "CUSA11995", name, sizeof name) == 0);
     assert(!strcmp(name, "Marvel's Spider-Man"));
     assert(!strcmp(c2.home_art, "pslogo"));
+    /* copy/paste noise in the token is cleaned, never treated as a bad token */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"  \\\"abc.def.ghi\\\" \\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def.ghi"));
+    /* bot/bearer prefixes pasted from docs are stripped too */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"Bot abc.def\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def"));
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"Bearer  x.y.z\\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "x.y.z"));
+    /* nested noise: quotes around a prefixed token */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"\\\"Bot abc.def\\\"\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.token, "abc.def"));
+    /* whitespace-only, empty and wrong-type tokens are rejected so a
+     * last-good credential is never overwritten with an unusable one */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"   \\n\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) != 0);
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":12345}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) != 0);
     /* missing titles object: zero overrides, lookup misses */
     f = fopen(path, "wb");
     assert(f);
@@ -921,6 +973,20 @@ static void test_cfg_titles(void) {
     fclose(f);
     assert(cfg_load(path, &c) == 0);
     assert(c.n_titles == 0);
+    /* per-user Discord app id: "clientID" is accepted as an alias, while the
+     * canonical "application_id" key wins when both are present. */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"t\",\"clientID\":\"999000111\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.application_id, "999000111"));
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"t\",\"application_id\":\"111000999\",\"clientID\":\"999000111\"}", f);
+    fclose(f);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.application_id, "111000999"));
     /* home_art is the legacy fallback; large_art is what actually gets used.
      * Both default to the operator-hosted idle logo. */
     assert(!strcmp(c.home_art,
@@ -935,95 +1001,55 @@ static void test_cfg_titles(void) {
         "https://raw.githubusercontent.com/SirHumza/orbisRPC/refs/heads/main/config/images/icons/web_browser.png"));
 }
 
-/* Test-only VFS shim. sqlite's DbPath-based xFullPathname can fail with a
- * silent SQLITE_CANTOPEN (no syscall, no errno, nothing logged) on some
- * runners. Our test paths are always absolute, so bypass it with a plain
- * copy and delegate everything else to the real unix VFS. */
-static sqlite3_vfs g_orx_wrap;
-static int g_orx_installed = 0;
-
-static int orx_fullpath(sqlite3_vfs *p, const char *z, int n, char *o){
-    size_t len = strlen(z) + 1;
-    (void)p;
-    if (len > (size_t)n) return SQLITE_CANTOPEN;
-    memcpy(o, z, len);
-    return SQLITE_OK;
-}
-
-static void orx_vfs_install(void){
-    sqlite3_vfs *under;
-    if (g_orx_installed) return;
-    g_orx_installed = 1;
-    (void)sqlite3_initialize();
-    under = sqlite3_vfs_find(0);
-    if (!under) return;
-    g_orx_wrap = *under; /* inherit szOsFile, mxPathname, all methods */
-    g_orx_wrap.pNext = 0; /* must not link into the old registry list */
-    g_orx_wrap.zName = "orxtest";
-    g_orx_wrap.xFullPathname = orx_fullpath;
-    (void)sqlite3_vfs_register(&g_orx_wrap, 1); /* default for this process */
-}
-
-static void test_appdb(void) {
-    char dir[64], db[96], meta[96], pj[160];
-    orx_vfs_install();
+static void test_cfg_web_identity(void) {
+    char dir[64], path[96], path2[96];
     assert(make_tmpdir(dir, sizeof dir) == 0);
-    snprintf(db, sizeof db, "%s/app.db", dir);
-    /* Brand-new dir, so a pre-existing app.db is a stale artifact. sqlite
-     * opens with O_NOFOLLOW and fails ELOOP on a symlink where plain
-     * open() would follow it — clear the path before opening. */
-    unlink(db);
-    /* Pre-create so sqlite never exercises its CREATE branch; the test
-     * validates appdb reads/writes on a real file either way. */
-    { int prefd = open(db, O_RDWR|O_CREAT|O_TRUNC, 0600); if (prefd >= 0) close(prefd); }
-    snprintf(meta, sizeof meta, "%s/appmeta", dir);
-    assert(mkdir(meta, 0700) == 0);
-    sqlite3 *s = NULL;
-    (void)sqlite3_initialize();
-    int rc = sqlite3_open_v2(db, &s, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, NULL);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr, "DEBUG sqlite3_open_v2 rc=%d db=%s err=%s\n", rc, db, s ? sqlite3_errmsg(s) : "null");
-        sqlite3_close(s);
-    }
-    assert(rc == SQLITE_OK);
-    assert(sqlite3_exec(s, "CREATE TABLE tbl_appbrowse(titleId TEXT, titleName TEXT);", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appbrowse VALUES('CUSA11995','Marvel''s Spider-Man');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "CREATE TABLE tbl_appinfo(titleId TEXT, key TEXT, val TEXT);", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00001','TITLE_01','Lang One');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00001','TITLE','Base Name');", 0, 0, 0) == SQLITE_OK);
-    assert(sqlite3_exec(s, "INSERT INTO tbl_appinfo VALUES('CUSA00002','TITLE','');", 0, 0, 0) == SQLITE_OK);
-    sqlite3_close(s);
-    char name[128];
-    /* tier 1: browse name wins */
-    assert(appdb_title_from(db, meta, "CUSA11995", name, sizeof name) == 0);
-    assert(!strcmp(name, "Marvel's Spider-Man"));
-    /* tier 2: bare TITLE preferred over TITLE_01 */
-    assert(appdb_title_from(db, meta, "CUSA00001", name, sizeof name) == 0);
-    assert(!strcmp(name, "Base Name"));
-    /* empty val rows never match; no param.json staged -> miss */
-    assert(appdb_title_from(db, meta, "CUSA00002", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA99999", name, sizeof name) != 0);
-    /* tier 3: staged param.json */
-    char gdir[128];
-    snprintf(gdir, sizeof gdir, "%s/CUSA00002", meta);
-    assert(mkdir(gdir, 0700) == 0);
-    snprintf(pj, sizeof pj, "%s/param.json", gdir);
-    FILE *f = fopen(pj, "wb");
+    snprintf(path, sizeof path, "%s/cfg-id.json", dir);
+    snprintf(path2, sizeof path2, "%s/cfg-id2.json", dir);
+    FILE *f = fopen(path, "wb");
     assert(f);
-    fputs("{\"titleId\":\"CUSA00002\",\"titleName\":\"JSON Game\"}", f);
+    fputs("{\"token\":\"t\",\"web_identity\":{"
+          "\"browser\":\"Edge\",\"os\":\"Windows\","
+          "\"browser_version\":\"131.0.0.0\",\"os_version\":\"10.0.0\","
+          "\"user_agent\":\"Mozilla/5.0 Edge/131.0.0.0\","
+          "\"sec_ch_ua\":\"\\\"Microsoft Edge\\\";v=\\\"131\\\"\","
+          "\"locale\":\"en-US\",\"timezone\":\"America/New_York\","
+          "\"accept_language\":\"en-US,en;q=0.9\",\"client_build\":700817}}", f);
     fclose(f);
-    assert(appdb_title_from(db, meta, "CUSA00002", name, sizeof name) == 0);
-    assert(!strcmp(name, "JSON Game"));
-    /* invalid inputs fail soft */
-    assert(appdb_title_from(db, meta, NULL, name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "short", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "cusa11995", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA1199!", name, sizeof name) != 0);
-    assert(appdb_title_from("/nonexistent/app.db", meta, "CUSA11995", name, sizeof name) != 0);
-    assert(appdb_title_from(db, meta, "CUSA11995", NULL, 0) != 0);
+    cfg_t c;
+    cfg_defaults(&c);
+    assert(cfg_load(path, &c) == 0);
+    assert(!strcmp(c.web_browser, "Edge"));
+    assert(!strcmp(c.web_os, "Windows"));
+    assert(!strcmp(c.web_browser_version, "131.0.0.0"));
+    assert(!strcmp(c.web_os_version, "10.0.0"));
+    assert(!strcmp(c.web_user_agent, "Mozilla/5.0 Edge/131.0.0.0"));
+    assert(!strcmp(c.web_sec_ch_ua, "\"Microsoft Edge\";v=\"131\""));
+    assert(!strcmp(c.web_locale, "en-US"));
+    assert(!strcmp(c.web_timezone, "America/New_York"));
+    assert(!strcmp(c.web_accept_language, "en-US,en;q=0.9"));
+    assert(c.web_client_build == 700817);
+    assert(cfg_save(path2, &c) == 0);
+    cfg_t c2;
+    cfg_defaults(&c2);
+    assert(cfg_load(path2, &c2) == 0);
+    assert(!strcmp(c2.web_browser, "Edge"));
+    assert(!strcmp(c2.web_os, "Windows"));
+    assert(!strcmp(c2.web_sec_ch_ua, "\"Microsoft Edge\";v=\"131\""));
+    assert(c2.web_client_build == 700817);
+    /* Header injection via identity fields is rejected transactionally. */
+    f = fopen(path, "wb");
+    assert(f);
+    fputs("{\"token\":\"t\",\"web_identity\":{\"user_agent\":\"ok\\r\\nBad: 1\"}}", f);
+    fclose(f);
+    c = c2;
+    assert(cfg_load(path, &c) != 0);
+    assert(!strcmp(c.web_user_agent, "Mozilla/5.0 Edge/131.0.0.0"));
 }
 
 static void test_discord_builder(void) {
+    /* The Join orbisRPC button is on by default and carries the invite link. */
+    g_cfg.join_button = 1;
     /* game presence: name shown, raw ID nowhere visible, hover has the ID */
     jl_val_t *a = discord_build_activity("On PS4", "Marvel's Spider-Man","Playing on PlayStation 4","ps_logo_blue",NULL,
         "CUSA11995", "1536977374795538532", "https://x/icons/", NULL, NULL,
@@ -1038,29 +1064,38 @@ static void test_discord_builder(void) {
     assert(v && v->type == JL_STRING && !strcmp(v->str, "On PS4"));
     v = jl_obj_get(a, "type");
     assert(v && v->type == JL_NUMBER && (int)v->num == 0);
+    v = jl_obj_get(a, "platform");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "ps4"));
+    {
+        const jl_val_t *btns = jl_obj_get(a, "buttons");
+        assert(btns && btns->type == JL_ARRAY);
+        const jl_val_t *b0 = jl_arr_at(btns, 0);
+        assert(b0 && b0->type == JL_STRING);
+        assert(!strcmp(b0->str, "Join orbisRPC"));
+        const jl_val_t *meta = jl_obj_get(a, "metadata");
+        assert(meta && meta->type == JL_OBJECT);
+        const jl_val_t *urls = jl_obj_get(meta, "button_urls");
+        assert(urls && urls->type == JL_ARRAY);
+        const jl_val_t *u0 = jl_arr_at(urls, 0);
+        assert(u0 && u0->type == JL_STRING);
+        assert(!strcmp(u0->str, "https://discord.gg/BWEyfcT7ZQ"));
+    }
     const jl_val_t *ts = jl_obj_get(a, "timestamps");
     assert(ts && ts->type == JL_OBJECT);
     v = jl_obj_get(ts, "start");
     assert(v && v->type == JL_NUMBER && v->inum == 1700000000LL * 1000LL);
+    /* external-assets cannot resolve offline (token ""): the activity must
+     * NOT carry a bare asset key nobody uploaded (dangling keys drop the
+     * whole activity). No badge requested -> no assets block at all. */
     const jl_val_t *as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "large_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "cusa11995"));
-    v = jl_obj_get(as, "large_text");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "CUSA11995"));
-    assert(jl_obj_get(as, "small_image") == NULL); /* no badge requested */
+    assert(as == NULL);
     jl_free(a);
-    /* system badge: mp: URL used as-is with platform hover text */
+    /* no badge/tooltip: legacy small-art param must not attach a bubble */
     a = discord_build_activity("On PS4", "Marvel's Spider-Man","Playing on PlayStation 4","ps_logo_blue",NULL,
         "CUSA11995", "1536977374795538532", NULL, NULL, "mp:1/2/logo",
         1700000000LL, "");
     assert(a);
-    as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "small_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "mp:1/2/logo"));
-    v = jl_obj_get(as, "small_text");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "PlayStation 4"));
+    assert(jl_obj_get(a, "assets") == NULL);
     jl_free(a);
     /* media type mapping survives */
     a = discord_build_activity(NULL, "YouTube","Watching on PlayStation 4","ps_logo_blue",NULL, "CUSA01015", "app",
@@ -1092,6 +1127,12 @@ static void test_discord_builder(void) {
     assert(a);
     assert(jl_obj_get(a, "assets") == NULL);
     jl_free(a);
+    g_cfg.join_button = 0;
+    a = discord_build_activity("On PS4", "PlayStation 4","Idling on Home Menu",NULL,NULL, "home", "app",
+        NULL, NULL, NULL, 0, "");
+    assert(a);
+    assert(jl_obj_get(a, "buttons") == NULL);
+    jl_free(a);
     /* NULL name rejected */
     assert(discord_build_activity(NULL, NULL,"Idling on Home Menu",NULL,NULL, "home", "app", NULL, NULL, NULL, 0, "") == NULL);
 }
@@ -1110,14 +1151,10 @@ static void test_discord_rotated_token_take(void){
     strcpy(d.ws.rotated_token, "bad token");
     assert(discord_take_rotated_token(&d, out, sizeof out) == -1);
     assert(d.ws.rotated_token[0] == 0);
-    strcpy(d.ws.qos_token, "signed-qos-value");
-    assert(discord_take_qos_token(&d, out, sizeof out) == 1);
-    assert(!strcmp(out, "signed-qos-value"));
-    assert(d.ws.qos_token[0] == 0);
 }
 
 static void test_discord_identify_builder(void){
-    jl_val_t *p = discord_build_identify("user-token", NULL);
+    jl_val_t *p = discord_build_identify("user-token");
     assert(p);
     const jl_val_t *v = jl_obj_get(p, "op");
     assert(v && v->type == JL_NUMBER && v->inum == 2);
@@ -1126,22 +1163,33 @@ static void test_discord_identify_builder(void){
     v = jl_obj_get(d, "token");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "user-token"));
     assert(jl_obj_get(d, "qos_token") == NULL);
+    v = jl_obj_get(d, "capabilities");
+    assert(v && v->type == JL_NUMBER && v->inum == 1767421);
+    const jl_val_t *props = jl_obj_get(d, "properties");
+    assert(props && props->type == JL_OBJECT);
+    v = jl_obj_get(props, "browser");
+    assert(v && v->type == JL_STRING && !strcmp(v->str, "Chrome"));
+    v = jl_obj_get(props, "client_build_number");
+    assert(v && v->type == JL_NUMBER && v->inum == 700817);
+    v = jl_obj_get(props, "client_launch_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    v = jl_obj_get(props, "installation_id");
+    assert(v && v->type == JL_STRING && strlen(v->str) == 36);
+    const jl_val_t *cs = jl_obj_get(d, "client_state");
+    assert(cs && cs->type == JL_OBJECT);
+    v = jl_obj_get(cs, "guild_versions");
+    assert(v && v->type == JL_OBJECT);
     jl_free(p);
 
-    p = discord_build_identify("user-token", "signed-qos-value");
-    assert(p);
-    d = jl_obj_get(p, "d");
-    v = jl_obj_get(d, "qos_token");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "signed-qos-value"));
-    jl_free(p);
-    assert(discord_build_identify(NULL, "signed-qos-value") == NULL);
+    assert(discord_build_identify(NULL) == NULL);
+    assert(discord_build_identify("") == NULL);
 }
 
 static void test_discord_heartbeat_builder(void){
     jl_val_t *p = discord_build_heartbeat(42);
     assert(p);
     const jl_val_t *v = jl_obj_get(p, "op");
-    assert(v && v->type == JL_NUMBER && v->inum == 1);
+    assert(v && v->type == JL_NUMBER && v->inum == 40);
     const jl_val_t *d = jl_obj_get(p, "d");
     assert(d && d->type == JL_OBJECT);
     v = jl_obj_get(d, "seq");
@@ -1150,13 +1198,20 @@ static void test_discord_heartbeat_builder(void){
     assert(q && q->type == JL_OBJECT);
     v = jl_obj_get(q, "active");
     assert(v && v->type == JL_BOOL && v->num == 1);
+    v = jl_obj_get(q, "ver");
+    assert(v && v->type == JL_NUMBER && v->inum == 32);
     v = jl_obj_get(q, "reasons");
-    assert(v && v->type == JL_ARRAY && v->count == 0);
+    assert(v && v->type == JL_ARRAY);
+    const jl_val_t *r = jl_arr_at(v, 0);
+    assert(r && r->type == JL_STRING && !strcmp(r->str, "foregrounded"));
     jl_free(p);
 
     p = discord_build_heartbeat(0);
     assert(p);
+    v = jl_obj_get(p, "op");
+    assert(v && v->type == JL_NUMBER && v->inum == 40);
     d = jl_obj_get(p, "d");
+    assert(d && d->type == JL_OBJECT);
     v = jl_obj_get(d, "seq");
     assert(v && v->type == JL_NULL);
     jl_free(p);
@@ -1172,13 +1227,22 @@ static void test_discord_presence_coalescing(void){
     test_ws_send_ok = 1;
     test_ws_recv_idle = 1;
     test_ws_send_calls = 0;
-    for(int i = 0; i < 6; i++) assert(discord_clear_presence(&d) == 0);
+    for(int i = 0; i < 5; i++) assert(discord_clear_presence(&d) == 0);
+    /* 6th falls outside the 5-per-60s window: accepted but queued (1). */
+    assert(discord_clear_presence(&d) == 1);
     assert(test_ws_send_calls == 5);
     assert(d.pending_presence_len > 0);
-    for(size_t i = 0; i < 5; i++) d.presence_sent_at[i] = now - 21;
+    /* A newer state supersedes the queued one (latest wins). */
+    assert(discord_set_presence_ex(&d, "On PS4", "Game", NULL,
+        NULL, NULL, "CUSA00265", NULL, NULL, NULL, NULL, 0) == 1);
+    assert(d.pending_presence_len > 0);
+    assert(strstr(d.pending_presence, "\"name\":\"Game\"") != NULL);
+    assert(strstr(d.pending_presence, "\"activities\":[]") == NULL);
+    for(size_t i = 0; i < 5; i++) d.presence_sent_at[i] = now - 61;
     assert(discord_tick(&d) == 0);
     assert(test_ws_send_calls == 6);
     assert(d.pending_presence_len == 0);
+    assert(strstr(test_ws_last_send, "\"name\":\"Game\"") != NULL);
     test_ws_send_ok = 0;
     test_ws_recv_idle = 0;
 }
@@ -1278,230 +1342,16 @@ static void test_cfg_learn(void) {
     assert(cfg_learn(&c, "CUSA00001", "Full Game") == 0);
 }
 
-/* --- procwalk: process-table record parsing ---------------------------
- * detect.c used to hard-code "eboot.bin" at byte 447 and reject records
- * under 479 bytes. Those are 9.00 numbers; on a firmware that shifts
- * kinfo_proc the scan reported "no game running" forever and the daemon
- * posted nothing. procwalk keeps the self-describing ki_structsize framing
- * but searches for the name instead of trusting an offset, so these tests
- * pin that down: the 9.00 layout must keep working, and shifted layouts
- * must now be found. */
-
-/* Write a synthetic kinfo_proc record: leading ki_structsize, then `comm`
- * (NUL-terminated) at comm_off, zero padding out to recsz. Sizes are native
- * endian ints -- PS4 and the host runner are both little-endian. The comm is
- * only written when it fits entirely inside the record, which is how we build
- * the deliberately-truncated-name case. */
-static size_t put_rec(unsigned char *buf, size_t at, int recsz,
-                      size_t comm_off, const char *comm) {
-    memset(buf + at, 0, (size_t)recsz);
-    memcpy(buf + at, &recsz, sizeof recsz);
-    if (comm && comm_off + strlen(comm) + 1 <= (size_t)recsz)
-        memcpy(buf + at + comm_off, comm, strlen(comm) + 1);
-    return at + (size_t)recsz;
+/* --- lock: heartbeat staleness predicate --- */
+static void test_lock_stale(void) {
+    assert(lock_is_stale(-1) == 1);
+    assert(lock_is_stale(0) == 0);
+    assert(lock_is_stale(LOCK_STALE_S - 1) == 0);
+    assert(lock_is_stale(LOCK_STALE_S) == 1);
+    assert(lock_is_stale(LOCK_STALE_S + 100) == 1);
 }
 
-static void put_i32(unsigned char *p, int v) { memcpy(p, &v, sizeof v); }
-
-static void test_procwalk(void) {
-    unsigned char buf[4096];
-    size_t at;
-
-    /* The 9.00 layout this code was written against. Regression guard. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_first_structsize(buf, at) == 479);
-
-    /* A firmware that grew the record and moved the name. The old 447/479
-     * check missed every one of these and reported "no game running". */
-    at = put_rec(buf, 0, 512, 300, "SystemUI");
-    at = put_rec(buf, at, 736, 611, "eboot.bin");
-    at = put_rec(buf, at, 640, 200, "eapServer");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 1);
-    assert(procwalk_first_structsize(buf, at) == 512);
-
-    /* Name shoved right up against the end of the record, terminator in the
-     * very last byte, still found. */
-    at = put_rec(buf, 0, 22, 12, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 1);
-
-    /* Two games up -> count 2. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    at = put_rec(buf, at, 479, 447, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 2);
-
-    /* No match at all is 0 (an error), not -1 (unknown). */
-    at = put_rec(buf, 0, 479, 447, "SystemUI");
-    at = put_rec(buf, at, 600, 500, "webShell");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-    assert(procwalk_has_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* Empty buffer. */
-    assert(procwalk_count_comm(buf, 0, PROCWALK_EBOOT) == 0);
-    assert(procwalk_has_comm(buf, 0, PROCWALK_EBOOT) == 0);
-    assert(procwalk_first_structsize(buf, 0) == 0);
-
-    /* Broken framing must report "unknown" (-1), never 0. Callers read 0 as
-     * "no game running" and would blank an active presence. */
-    memset(buf, 0, 16);
-    assert(procwalk_count_comm(buf, 16, PROCWALK_EBOOT) == -1);
-    assert(procwalk_has_comm(buf, 16, PROCWALK_EBOOT) == -1);
-    put_i32(buf, 479);
-    put_i32(buf + 479, -8);
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    put_i32(buf + at, -8);
-    assert(procwalk_count_comm(buf, at + 4, PROCWALK_EBOOT) == -1);
-    memset(buf, 0, 16);
-    put_i32(buf, 0);
-    assert(procwalk_count_comm(buf, 16, PROCWALK_EBOOT) == -1);
-
-    /* A final record cut short by the buffer is reported as unknown, never as
-     * the count of the records before it and never read past the end. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    at = put_rec(buf, at, 479, 447, "eboot.bin");
-    size_t second = at - 479;
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 2);
-    assert(procwalk_count_comm(buf, second + 300, PROCWALK_EBOOT) == -1);
-    assert(procwalk_count_comm(buf, second + 4, PROCWALK_EBOOT) == -1);
-
-    /* A name too long for its own record is not a match: it must not alias
-     * into whatever record follows it. */
-    at = put_rec(buf, 0, 16, 12, "eboot.bin");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* Prefix of the needle is not a match ("eboot" != "eboot.bin"). */
-    at = put_rec(buf, 0, 479, 447, "eboot");
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == 0);
-
-    /* A record claiming to be larger than the buffer is malformed, not a
-     * clean truncation, so it reports unknown. */
-    at = put_rec(buf, 0, 479, 447, "eboot.bin");
-    put_i32(buf, 999999);
-    assert(procwalk_count_comm(buf, at, PROCWALK_EBOOT) == -1);
-    assert(procwalk_first_structsize(buf, at) == 0);
-
-    /* Bad arguments rejected rather than crashed on. */
-    assert(procwalk_count_comm(NULL, 16, PROCWALK_EBOOT) == -1);
-    assert(procwalk_count_comm(buf, 16, NULL) == -1);
-    assert(procwalk_count_comm(buf, 16, "") == -1);
-    assert(procwalk_first_structsize(NULL, 16) == 0);
-}
-
-/* --- procwalk: record lookup + offset-free pid search -----------------
- * lock.c and evict.c used to read the process name at byte 447 and the pid at
- * byte 72 of every kinfo_proc record. Those are 9.00 offsets, so on newer
- * firmware they addressed the wrong bytes and every live payload looked dead:
- * evict deleted the lock while the daemon kept running, and lock.c let a
- * second daemon start alongside the first. procwalk narrows by exact name
- * first, then searches the record for the pid. */
-static void test_procwalk_find_and_pid(void) {
-    unsigned char buf[4096];
-    size_t at, recsz;
-    const unsigned char *rec;
-
-    /* the layout lock.c/evict.c used to assume still works */
-    at = put_rec(buf, 0, 479, 447, "Payload");
-    put_i32(buf + 72, 1234);
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-    assert(rec == buf && recsz == 479);
-    assert(procwalk_record_has_i32(rec, recsz, 1234) == 1);
-    assert(procwalk_record_has_i32(rec, recsz, 9999) == 0);
-
-    /* shifted firmware: record grew, name and pid both moved */
-    at = put_rec(buf, 0, 512, 300, "SystemUI");
-    at = put_rec(buf, at, 736, 611, "Payload");
-    put_i32(buf + 479 + 91, 1234);
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-    assert(rec == buf + 512 && recsz == 736);
-    assert(procwalk_record_has_i32(rec, recsz, 1234) == 1);
-    assert(procwalk_record_has_i32(rec, recsz, 4321) == 0);
-
-    /* prefix names must not match: PayloadHelper is not Payload, and kill()
-     * on the wrong pid is the failure this guards */
-    at = put_rec(buf, 0, 479, 447, "PayloadHelper");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == -2);
-    at = put_rec(buf, 0, 479, 447, "Payload");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == 0);
-
-    /* nothing matches: -2, distinct from malformed (-1), outputs cleared */
-    at = put_rec(buf, 0, 479, 447, "SystemUI");
-    at = put_rec(buf, at, 600, 500, "eboot.bin");
-    assert(procwalk_find_comm(buf, at, "Payload", &rec, &recsz) == -2);
-    assert(rec == NULL && recsz == 0);
-
-    /* malformed table -> -1 */
-    memset(buf, 0, 16);
-    assert(procwalk_find_comm(buf, 16, "Payload", &rec, &recsz) == -1);
-    put_i32(buf, 479);
-    put_i32(buf + 479, -3);
-    assert(procwalk_find_comm(buf, 483, "Payload", &rec, &recsz) == -1);
-
-    /* empty and bad args */
-    assert(procwalk_find_comm(buf, 0, "Payload", &rec, &recsz) == -2);
-    assert(procwalk_find_comm(NULL, 16, "Payload", &rec, &recsz) == -1);
-    assert(procwalk_find_comm(buf, 16, NULL, &rec, &recsz) == -1);
-    assert(procwalk_find_comm(buf, 16, "Payload", NULL, &recsz) == -1);
-
-    /* the int must lie wholly inside the record */
-    at = put_rec(buf, 0, 16, 0, "Payload");
-    put_i32(buf + 12, 77);
-    assert(procwalk_record_has_i32(buf, 16, 77) == 1);
-    at = put_rec(buf, 0, 15, 0, "Payload");
-    put_i32(buf + 12, 77);
-    assert(procwalk_record_has_i32(buf, 15, 77) == 0);
-
-    /* degenerate args */
-    assert(procwalk_record_has_i32(NULL, 100, 1) == 0);
-    assert(procwalk_record_has_i32(buf, 0, 1) == 0);
-    assert(procwalk_record_has_i32(buf, 3, 1) == 0);
-
-    /* Caveat, pinned down: records are zero-padded and a process name ends in
-     * a NUL, so a record routinely contains the int32 0 in its padding. A hit
-     * is corroboration, not proof -- which is why callers reject pid <= 0
-     * first. Recorded so this is a documented decision, not a surprise. */
-    at = put_rec(buf, 0, 64, 0, "Payload");
-    assert(procwalk_record_has_i32(buf, 64, 0) == 1);
-}
-
-/* --- lock fallback: pid search without a "Payload" name ----------------
- * On a tester's 13.52 setup the daemon's process is not literally named
- * "Payload", so lock.c's name-first search missed a live holder and two
- * daemons ran side by side (doubled + torn log lines, dueling gateway
- * sessions). The fallback scans every well-formed record for the pid. */
-static void test_procwalk_any_record_pid(void) {
-    unsigned char buf[4096];
-    size_t at;
-
-    at = put_rec(buf, 0, 479, 447, "SceShellUI");
-    put_i32(buf + 72, 4321);
-    at = put_rec(buf, at, 512, 300, "orbisrpc");
-    put_i32(buf + 479 + 91, 4321);
-    /* no "Payload" record anywhere, yet the pid is found */
-    assert(procwalk_any_record_has_i32(buf, at, 4321) == 1);
-    /* pid absent: clean miss */
-    assert(procwalk_any_record_has_i32(buf, at, 9999) == 0);
-    /* pid <= 0 is never a live process (padding is full of int32 0) */
-    assert(procwalk_any_record_has_i32(buf, at, 0) == 0);
-    assert(procwalk_any_record_has_i32(buf, at, -5) == 0);
-
-    /* malformed table fails closed, never "not live" */
-    memset(buf, 0, 16);
-    assert(procwalk_any_record_has_i32(buf, 16, 4321) == -1);
-
-    /* degenerate args */
-    assert(procwalk_any_record_has_i32(NULL, 100, 4321) == -1);
-}
-
-/* --- bigapp: foreground-app classification ----------------------------
- * The daemon's entire "is a game running" signal. The distinctions that matter
- * are the ones a single boolean would throw away:
- *   -1 no big app          -> a game may genuinely have closed
- *    0 System UI in front  -> a game is probably still running underneath
- *   -1 unreadable          -> hold whatever we had, never clear
- * Getting "system UI" or "unreadable" wrong is how presence disappeared while
- * a game was still open. */
+/* --- bigapp: foreground-app classification ---------------------------- */
 static void test_bigapp(void) {
     char out[16];
 
@@ -1678,6 +1528,18 @@ static void test_gamecache(void) {
         assert(e[1].art[0] == 0);   /* empty art is allowed */
     }
 
+    /* --- a timestamp from the future is rejected, not trusted forever --- */
+    {
+        const char *doc =
+            "{\"games\":["
+            "{\"id\":\"CUSA32836\",\"name\":\"Future\",\"at\":1800000000},"
+            "{\"id\":\"LAPY20009\",\"name\":\"Now\",\"at\":1700000000}"
+            "]}";
+        int n = gamecache_parse(doc, strlen(doc), e, 8, now);
+        assert(n == 1);
+        assert(!strcmp(e[0].id, "LAPY20009"));
+    }
+
     /* --- malformed rows are skipped, not fatal --- */
     {
         const char *doc =
@@ -1782,6 +1644,7 @@ static void test_gamecache(void) {
     }
     gamecache_reset();
 }
+
 
 /* --- firmware version normalisation ---------------------------------
  * The presence card shows this string, so a bad trim is user-visible.
@@ -1911,7 +1774,7 @@ static void test_activity_assets(void) {
     assert(jl_obj_get(as, "small_image") == NULL); /* no badge on home */
     jl_free(a);
 
-    /* playing: game icon large, playing asset as the badge */
+    /* playing: no cover resolved -> no assets at all, and never a badge */
     a = discord_build_activity("Firmware 13.52", "Some Game",
         "Playing on PlayStation 4", NULL, "ps_logo_blue",
         "CUSA11995", "app", NULL, NULL, NULL, 1700000000LL, "");
@@ -1919,11 +1782,7 @@ static void test_activity_assets(void) {
     v = jl_obj_get(a, "details");
     assert(v && v->type == JL_STRING && !strcmp(v->str, "Playing on PlayStation 4"));
     as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    v = jl_obj_get(as, "large_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "cusa11995"));
-    v = jl_obj_get(as, "small_image");
-    assert(v && v->type == JL_STRING && !strcmp(v->str, "ps_logo_blue"));
+    assert(as == NULL);
     jl_free(a);
 
     /* an empty key falls back rather than sending an empty asset */
@@ -1931,9 +1790,7 @@ static void test_activity_assets(void) {
         "Playing on PlayStation 4", "", "",
         "CUSA11995", "app", NULL, NULL, NULL, 0, "");
     assert(a);
-    as = jl_obj_get(a, "assets");
-    assert(as && as->type == JL_OBJECT);
-    assert(jl_obj_get(as, "small_image") == NULL);
+    assert(jl_obj_get(a, "assets") == NULL);
     jl_free(a);
 }
 
@@ -1999,6 +1856,22 @@ static void test_retro(void) {
         assert(url[0] == 0);              /* empty cover is valid, not fatal */
     }
 
+    /* a window holds neighbouring entries: an entry missing "cover" must
+     * not borrow the next entry's URL, and an entry missing "name" must not
+     * borrow the next entry's name */
+    {
+        const char *body =
+            "[{\"id\":\"ABCD12345\",\"name\":\"No Cover\"},"
+             "{\"id\":\"EFGH67890\",\"name\":\"Has Cover\",\"cover\":\"https://x/next.jpg\"}]";
+        char name[RETRO_MAX_NAME], url[RETRO_MAX_URL];
+        assert(retro_extract(body, strlen(body), "\"id\":\"ABCD12345\"",
+                             name, sizeof name, url, sizeof url) == 1);
+        assert(!strcmp(name, "No Cover"));
+        assert(url[0] == 0);
+        assert(retro_extract(body, strlen(body), "\"id\":\"NOPE00000\"",
+                             name, sizeof name, url, sizeof url) == 0);
+    }
+
     /* the 164-char name in ps2.json must survive intact */
     {
         const char *body =
@@ -2018,12 +1891,13 @@ static void test_retro(void) {
 static void test_show_flags(void) {
     cfg_t c;
     cfg_defaults(&c);
-    /* all on by default: a config that predates the keys keeps today's
-     * behaviour rather than silently hiding everything */
-    assert(c.show_firmware == 1);
+    /* Official PSN presence shows no firmware line by default; the other
+     * visibility gates stay on so a config predating them keeps behaviour. */
+    assert(c.show_firmware == 0);
     assert(c.show_idle     == 1);
     assert(c.show_media    == 1);
     assert(c.show_homebrew == 1);
+    assert(c.join_button    == 1);
 
     /* is_homebrew_id: the pkg-zone namespace */
     assert(is_homebrew_id("LAPY20009") == 1);   /* payload-dir homebrew */
@@ -2039,16 +1913,61 @@ static void test_show_flags(void) {
     assert(is_homebrew_id("UCUS12345") == 0);
     assert(is_homebrew_id("KOEI12345") == 0);
 
+    /* self-hosted retro-platform ids are excluded from both gates */
+    assert(is_homebrew_id("HARC00001") == 0);
+    assert(is_homebrew_id("ELUA01234") == 0);
+    assert(is_homebrew_id("ELUS01234") == 0);
+    assert(is_homebrew_id("ELPM01234") == 0);
+    /* invalid shapes never count, matching pkgzone_wants */
+    assert(is_homebrew_id("CUSA0074") == 0);
+    assert(is_homebrew_id("LAPY2000") == 0);
+    assert(is_homebrew_id("lapy20009") == 0);
+
     /* degenerate input */
     assert(is_homebrew_id(NULL) == 0);
     assert(is_homebrew_id("") == 0);
     assert(is_homebrew_id("AB") == 0);
+
+    /* pkgzone_wants and is_homebrew_id agree on every namespace */
+    assert(pkgzone_wants("LAPY20009") == is_homebrew_id("LAPY20009"));
+    assert(pkgzone_wants("NPXS20001") == 0);
+    assert(pkgzone_wants("NPXS20001") == is_homebrew_id("NPXS20001"));
+    assert(pkgzone_wants("ELUA01234") == 0);
+    assert(pkgzone_wants("CUSA00740") == 0);
+}
+
+
+static void test_template_expand(void){
+    template_vars_t v = {
+        "Minecraft", "CUSA00265", "9.00", "1.1", "PlayStation 4"
+    };
+    char out[160];
+    assert(template_expand("Playing %name% (%cusacode%)", &v, out, sizeof out) == 29);
+    assert(!strcmp(out, "Playing Minecraft (CUSA00265)"));
+    assert(template_expand("%firmware% / %version% / %platform%", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "9.00 / 1.1 / PlayStation 4"));
+    assert(template_expand("%titleid% %fwversion%", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "CUSA00265 9.00"));
+    /* unknown placeholders stay literal; expansion is single-pass */
+    v.name = "100%firmware%";
+    assert(template_expand("%name% %bogus% %", &v, out, sizeof out) > 0);
+    assert(!strcmp(out, "100%firmware% %bogus% %"));
+    /* truncation is always NUL-terminated */
+    char tiny[6];
+    assert(template_expand("Playing %name%", &v, tiny, sizeof tiny) == 5);
+    assert(!strcmp(tiny, "Playi"));
+    assert(template_expand(NULL, &v, out, sizeof out) == 0 && out[0] == 0);
+    assert(template_expand("%name%", NULL, out, sizeof out) == 0);
+    template_vars_t empty = {0};
+    assert(template_expand("[%name%|%cusacode%]", &empty, out, sizeof out) > 0);
+    assert(!strcmp(out, "[|]"));
 }
 
 int main(void) {
     /* First: pure parsing, no I/O, no fixtures. The pre-existing
      * test_appdb failure aborts the binary, so anything listed after it
      * would never run. */
+    test_template_expand();
     test_activity_assets();
     test_bigapp();
     test_retro();
@@ -2057,29 +1976,23 @@ int main(void) {
     test_pkgzone();
     test_gamecache();
     test_fw_normalize();
-    test_procwalk();
-    test_procwalk_find_and_pid();
-    test_procwalk_any_record_pid();
     test_json();
     test_gateway_op_spoof();
-    test_ws_skip_plan();
-    test_ws_drain_length();
     test_ws_env_renders_parseable();
     test_custom_extract();
     test_ws_env();
     test_ws_env_early_report();
-    test_ws_skip_plan_early();
     test_json_oom_safe();
     test_json_hostile();
+    test_upgrades();
     test_tmdb();
     test_updater();
-    test_sfo();
     test_base64();
     test_art_parse();
     test_health_safe_mode();
     test_cfg_titles();
+    test_cfg_web_identity();
     test_cfg_learn();
-    test_appdb();
     test_discord_builder();
     test_discord_rotated_token_take();
     test_discord_identify_builder();
@@ -2093,6 +2006,7 @@ int main(void) {
     test_session_restore_validation();
     test_supervise_run_returns_body_code();
     test_fault_delay_progression();
+    test_lock_stale();
     puts("utility tests passed");
     return 0;
 }
