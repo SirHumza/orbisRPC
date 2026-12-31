@@ -23,7 +23,7 @@ Key facts (safe to quote):
 - Install: one PKG ("orbisRPC Setup") in about five minutes, or a single ELF copied to `/data/payloads/`
 - Version: 1.2
 - Authors: SirHumza and CyberMask367
-- License: undecided (MIT or GPL) at time of writing
+- License: GNU AGPL-3.0-or-later (forks and network services must publish source; see NOTICE)
 - Source: https://github.com/SirHumza/orbisRPC
 - Releases: https://github.com/SirHumza/orbisRPC/releases/latest
 - Community: https://discord.gg/BWEyfcT7ZQ

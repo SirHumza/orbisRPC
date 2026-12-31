@@ -18,7 +18,7 @@ Scope: planning for clean branch 1.1, console-only PS4 daemon. No product code i
 3. Reproduce credential replacement through the actual Gateway message path, including large READY frames, then test safe persistence and subsequent authentication.
 4. Compare resumption, heartbeat, retry, and presence queue behavior with existing implementations before adding abstractions or dependencies.
 5. Test correctness separately from account intervention: no claim that heartbeat fixes, headers, or copied fingerprints prevent password-reset challenges.
-6. Before importing any permissively licensed code, pin the source revision and retain required notices. Do not add GPL code or a project LICENSE.
+6. Before importing any third-party code, pin the source revision, retain required notices, and keep it compatible with the project license (AGPL-3.0-or-later).
 
 ## Limits
 

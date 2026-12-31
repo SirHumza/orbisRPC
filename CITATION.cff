@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use orbisRPC as a reference or in a derivative project, please cite it."
+title: "orbisRPC"
+type: software
+version: 1.2
+license: AGPL-3.0-or-later
+repository-code: "https://github.com/SirHumza/orbisRPC"
+url: "https://sirhumza.github.io/orbisRPC/"
+authors:
+  - name: "SirHumza"
+  - name: "CyberMask367"

@@ -68,4 +68,10 @@ ORBISRPC_STRICT_SECRETS=1 python3 tests/e2e_consumer.py
 
 Use `python3 scripts/add_custom_title.py` to add title metadata. Include firmware details and relevant redacted logs in bug reports; never include account tokens or other private data. orbisRPC is maintained by SirHumza and CyberMask367, with testing and title metadata contributions from the community.
 
-The repository does not currently declare a project license. Check with the maintainers before redistributing modified builds.
+## License
+
+orbisRPC is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) for the full license text.
+
+This is a strong copyleft license: if you publish a modified build, distribute a fork, or run a modified version as a network service, you must make the complete corresponding source code available under the same license and preserve the original notices. Additional attribution and citation terms are in [NOTICE](NOTICE).
+
+If you use orbisRPC as a reference in another project, an AI-assisted reimplementation, or a write-up, please cite it as described in [CITATION.cff](CITATION.cff).

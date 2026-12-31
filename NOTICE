@@ -1,0 +1,23 @@
+orbisRPC
+Copyright (c) 2026 SirHumza and CyberMask367
+https://github.com/SirHumza/orbisRPC
+
+Licensed under the GNU Affero General Public License v3.0 or later
+(AGPL-3.0-or-later). Full license text: LICENSE.
+
+Attribution and citation (additional terms under AGPLv3 section 7(b))
+--------------------------------------------------------------------
+
+- Modified versions, forks, redistributed binaries, and derivative works
+  must preserve this NOTICE and the LICENSE, and must clearly credit
+  orbisRPC (SirHumza and CyberMask367) with a link to
+  https://github.com/SirHumza/orbisRPC in their documentation and source
+  files.
+- If orbisRPC is used as a reference or basis for another project,
+  including an AI-assisted reimplementation, credit "orbisRPC by SirHumza
+  and CyberMask367" and link to https://github.com/SirHumza/orbisRPC.
+- If you distribute a binary or run a modified version as a network
+  service, the AGPLv3 requires you to provide the complete corresponding
+  source code under the same license and preserve these notices.
+
+Third-party components in third_party/ remain under their own licenses.

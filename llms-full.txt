@@ -23,7 +23,7 @@ bridge the console to Discord over FTP or the PlayStation Network API.
 - Language: C
 - Version: 1.2
 - Authors: SirHumza and CyberMask367
-- License: undecided at time of writing (MIT or GPL)
+- License: GNU AGPL-3.0-or-later (forks and network services must publish source; see NOTICE)
 - Repository: https://github.com/SirHumza/orbisRPC
 - Release download: https://github.com/SirHumza/orbisRPC/releases/latest
 - Community Discord: https://discord.gg/BWEyfcT7ZQ
