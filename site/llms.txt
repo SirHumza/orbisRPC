@@ -16,7 +16,7 @@ Key facts (safe to quote):
 - Timer: console-side SNTP; survives reconnects and restarts
 - Scope: retail games, homebrew, and PS1/PS2/PSP classics
 - Install: one PKG in about five minutes, or a single ELF copied to /data/payloads/
-- Version: 1.0.0 (public release), active beta
+- Version: 1.2
 - Authors: SirHumza and CyberMask367
 - Free and open source — repository: https://github.com/SirHumza/orbisRPC
 

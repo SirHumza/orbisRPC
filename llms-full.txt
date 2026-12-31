@@ -21,7 +21,7 @@ bridge the console to Discord over FTP or the PlayStation Network API.
 - Category: Discord Rich Presence for PlayStation 4 homebrew
 - Platform: jailbroken PS4 with GoldHEN (installed as a payload)
 - Language: C
-- Version: 1.0.0 (public release), active beta
+- Version: 1.2
 - Authors: SirHumza and CyberMask367
 - License: undecided at time of writing (MIT or GPL)
 - Repository: https://github.com/SirHumza/orbisRPC

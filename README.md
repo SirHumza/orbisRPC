@@ -2,17 +2,17 @@
   <img src="config/images/icons/logo.png" width="112" alt="orbisRPC logo">
 </p>
 
-<h1 align="center">orbisRPC <sup>1.2-beta</sup></h1>
+<h1 align="center">orbisRPC <sup>1.2</sup></h1>
 
 <p align="center">Your PS4 game, cover art and play timer on Discord.<br>Runs on the console with GoldHEN. No PC left running.</p>
 
 <p align="center">
-  <a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta"><img src="https://img.shields.io/badge/release-1.2--beta-687fff?style=for-the-badge" alt="Release 1.2-beta"></a>
-  <a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta"><img src="https://img.shields.io/badge/download-ELF-252a38?style=for-the-badge" alt="Download standalone ELF"></a>
+  <a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2"><img src="https://img.shields.io/badge/release-1.2-687fff?style=for-the-badge" alt="Release 1.2"></a>
+  <a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2"><img src="https://img.shields.io/badge/download-ELF-252a38?style=for-the-badge" alt="Download standalone ELF"></a>
   <a href="https://discord.gg/BWEyfcT7ZQ"><img src="https://img.shields.io/badge/community-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Discord"></a>
 </p>
 
-<p align="center"><a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta">Release</a> · <a href="https://sirhumza.github.io/orbisRPC/guide.html">Setup guide</a> · <a href="https://discord.gg/BWEyfcT7ZQ">Discord</a></p>
+<p align="center"><a href="https://github.com/SirHumza/orbisRPC/releases/tag/v1.2">Release</a> · <a href="https://sirhumza.github.io/orbisRPC/guide.html">Setup guide</a> · <a href="https://discord.gg/BWEyfcT7ZQ">Discord</a></p>
 
 <p align="center"><b>Maintainer on Discord:</b> <code>sirhumza</code></p>
 
@@ -24,13 +24,13 @@
 
 <p align="center"><sub>Discord-style mockup based on your profile. The timer loops from 9:15 to 9:30 as a demo.</sub></p>
 
-## 1.2-beta — reliability fixes
+## 1.2 — reliability fixes
 
-Version 1.2-beta fixes the biggest causes of 4004 token rejections by making the Discord web client identity configurable (`web_identity`: browser/OS/UA/Sec-CH-UA/build) and matching it across IDENTIFY, the WebSocket upgrade and REST, persists READY token rotation and QoS state, adds TCP-Date/NTP clock fallback and DoH/DNS resilience, hardens the single-instance lock heartbeat, improves title/cover detection and verified self-updates, and ships a `.bin` wrapper so GoldHEN 14+ no longer exits silently on the plain ELF. It also stops shipping the old Setup PKG.
+Version 1.2 fixes the biggest causes of 4004 token rejections by making the Discord web client identity configurable (`web_identity`: browser/OS/UA/Sec-CH-UA/build) and matching it across IDENTIFY, the WebSocket upgrade and REST, persists READY token rotation and QoS state, adds TCP-Date/NTP clock fallback and DoH/DNS resilience, hardens the single-instance lock heartbeat, improves title/cover detection and verified self-updates, and ships a `.bin` wrapper so GoldHEN 14+ no longer exits silently on the plain ELF. It also stops shipping the old Setup PKG.
 
 ## Install
 
-Download from the [1.2-beta release page](https://github.com/SirHumza/orbisRPC/releases/tag/v1.2-beta):
+Download from the [1.2 release page](https://github.com/SirHumza/orbisRPC/releases/tag/v1.2):
 
 - **GoldHEN 14+:** `orbisRPC.bin` → copy to `/data/payloads/orbisRPC.bin` and launch it with the GoldHEN payload loader. The plain ELF can exit silently on newer GoldHEN builds.
 - **Older GoldHEN / elfldr:** `orbisRPC.elf` → copy to `/data/payloads/orbisRPC.elf` and launch it.

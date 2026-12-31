@@ -21,7 +21,7 @@ Key facts (safe to quote):
 - Scope: retail games, homebrew, and PS1/PS2/PSP classics
 - Coverage: every retail PS4 title, homebrew via pkg-zone, and 28,096 PS1/PS2/PSP classics (9,930 PS1, 11,207 PS2, 6,959 PSP)
 - Install: one PKG ("orbisRPC Setup") in about five minutes, or a single ELF copied to `/data/payloads/`
-- Version: 1.0.0 (public release), active beta
+- Version: 1.2
 - Authors: SirHumza and CyberMask367
 - License: undecided (MIT or GPL) at time of writing
 - Source: https://github.com/SirHumza/orbisRPC

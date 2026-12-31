@@ -77,7 +77,7 @@ jobs:
 
             For updates, replace the payload and keep `/data/orbisRPC/config.json` so your settings and token remain in place. The old Setup PKG is no longer shipped.
 
-            ## Version 1.2-beta
+            ## Version 1.2
 
             Matches the Discord web identity (configurable `web_identity`; fixes most 4004 token rejections), preserves READY token rotation and QoS state, adds TCP-Date/NTP clock fallback and DoH/DNS resilience, hardens the single-instance lock heartbeat, improves title/cover detection plus updater verification and recovery, and adds the GoldHEN 14+ `.bin` wrapper.
 

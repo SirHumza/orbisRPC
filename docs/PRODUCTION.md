@@ -1,6 +1,6 @@
 # OrbisRPC Production Report
 
-Status: 2026-12-22, v1.2-beta (`dd6f9e5`, `34b5d29` and the audit
+Status: 2026-12-22, v1.2 (`dd6f9e5`, `34b5d29` and the audit
 cleanup commit), payload `build-sdk/orbisrpc_sdk.elf` (daemon-world linkage
 only, zero baked titles). Verified on host: `make -C tests test`,
 `make -C tests asan` and `ORBISRPC_STRICT_SECRETS=1 python3 tests/e2e_consumer.py`

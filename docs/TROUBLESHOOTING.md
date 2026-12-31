@@ -110,7 +110,7 @@ The payload is built against the ps4-payload-sdk with offsets through 14.04
 (13.50, 13.52, 14.00, 14.02, 14.04). GoldHEN 14+ must launch `orbisRPC.bin`;
 the plain ELF can exit silently there. On 14.02 the daemon should create
 `/data/orbisRPC` itself; if it does not appear, confirm you are running the
-1.2-beta `.bin` (not a stale copy) and check `/data/orbisRPC/log.txt`. If the
+1.2 `.bin` (not a stale copy) and check `/data/orbisRPC/log.txt`. If the
 log says `FATAL: cannot create /data/orbisRPC`, create `/data/orbisRPC` (mode
 0777) manually over FTP and relaunch. Hardware testing is still primarily on
 9.00-13.52, so please report 14.02/14.04 results with a redacted log.
